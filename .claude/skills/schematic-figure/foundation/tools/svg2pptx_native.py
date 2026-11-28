@@ -700,7 +700,7 @@ def segs_bbox(segs):
 
 # ---- regions and polygon booleans (PowerPoint has no clip path, so the geometry itself is cut) -------------------
 # A region is ('rings', rings, rule): closed polygons (lists of points) filled with the fill rule 'nonzero' or
-# 'evenodd'; or ('and', [regions]) or ('or', [regions]). The boolean below works for any such expression: it splits
+# 'evenodd'; or ('and', [regions]), ('or', [regions]) or ('not', region). The boolean below works for any such expression: it splits
 # every edge where it meets another, keeps the pieces that have the region on one side only, and links them into
 # rings. Its rings never cross and are oriented with the region on their left, so they fill the region exactly under
 # either fill rule, holes and touching pieces included. Plain Python, floats, tolerances relative to the extent.
@@ -774,6 +774,8 @@ def ring_region(rings, rule='nonzero'):
 def region_rings(reg):
     if reg[0] == 'rings':
         return list(reg[1])
+    if reg[0] == 'not':
+        return region_rings(reg[1])
     return [r for sub in reg[1] for r in region_rings(sub)]
 
 
@@ -783,6 +785,8 @@ def region_has(reg, p):
         return all(region_has(r, p) for r in reg[1])
     if reg[0] == 'or':
         return any(region_has(r, p) for r in reg[1])
+    if reg[0] == 'not':
+        return not region_has(reg[1], p)
     x, y = p
     w = 0
     ylo, bh, bands = reg[4]
@@ -2407,6 +2411,13 @@ class Converter:
                 continue
             st = self.style_of(ch, parent_st)
             Mc = mat_mul(M, parse_transform(ch.get('transform')))
+            mid = url_id(ch.get('mask'))
+            if mid and st.get('_mask'):
+                reg = self.mask_region(mid, Mc, ch, tag)
+                if reg is not None:
+                    st = dict(st, _clips=list(st.get('_clips', [])) + [reg])
+                    st.pop('_mask')
+                    self.stats['masks applied as clips'] += 1
             cpid = url_id(ch.get('clip-path'))
             if cpid:
                 reg = self.clip_region(cpid, Mc, ch, tag)
@@ -2523,6 +2534,123 @@ class Converter:
                 return None
             reg = ('and', [reg, sub])
         return reg
+
+    def mask_region(self, mid, M, el, tag):
+        """The mask mid as a region in slide EMU, when it is a clip in disguise: its content is shapes painted with
+        full coverage or none (luminance masks: opaque white or black; mask-type alpha: any opaque paint), so the
+        mask is the area those shapes cover, white adding and black taking away in painting order, cut to the mask's
+        own rectangle. None for anything else (grey, gradients that vary, opacity, strokes, images, text)."""
+        mk = self.defs.get(mid)
+        if mk is None or local(mk.tag) != 'mask':
+            return None
+        alpha = (mk.get('mask-type') or style_prop(mk, 'mask-type')) == 'alpha'
+        bb = None
+        if mk.get('maskUnits') != 'userSpaceOnUse' or mk.get('maskContentUnits') == 'objectBoundingBox':
+            bb = self.user_bbox(el, tag)
+            if bb is None or bb[2] <= bb[0] or bb[3] <= bb[1]:
+                return None
+        if mk.get('maskUnits') == 'userSpaceOnUse':
+            vx, vy, vw, vh = self.vb
+
+            def length(v, size, origin, default):
+                if v is None:
+                    return default
+                return origin + num(v) * size if v.strip().endswith('%') else num(v)
+            x, y = length(mk.get('x'), vw, vx, vx - 0.1 * vw), length(mk.get('y'), vh, vy, vy - 0.1 * vh)
+            w, h = length(mk.get('width'), vw, 0.0, 1.2 * vw), length(mk.get('height'), vh, 0.0, 1.2 * vh)
+        else:
+            bw, bh = bb[2] - bb[0], bb[3] - bb[1]
+            x, y = bb[0] + num(mk.get('x'), -0.1) * bw, bb[1] + num(mk.get('y'), -0.1) * bh
+            w, h = num(mk.get('width'), 1.2) * bw, num(mk.get('height'), 1.2) * bh
+        if w <= 0 or h <= 0:
+            return None
+        box = ring_region([[mat_apply(M, x, y), mat_apply(M, x + w, y), mat_apply(M, x + w, y + h),
+                            mat_apply(M, x, y + h)]])
+        Mc = M if mk.get('maskContentUnits') != 'objectBoundingBox' else mat_mul(
+            M, (bb[2] - bb[0], 0.0, 0.0, bb[3] - bb[1], bb[0], bb[1]))
+        sm = dict(self.base_style)
+        for a in reversed(list(mk.iterancestors())):
+            sm = self.style_of(a, sm)
+        sm = self.style_of(mk, sm)
+        sm['_opacity'] = 1.0
+        reg = ('or', [])
+        reg = self.mask_paint(mk, Mc, sm, alpha, reg, 0)
+        if reg is None:
+            return None
+        return ('and', [box, reg])
+
+    def mask_paint(self, node, M, st, alpha, reg, depth):
+        """Paint the children of node into the region reg (see mask_region). None when one is not exact."""
+        if depth > 8:
+            return None
+        for k in node:
+            if not isinstance(k.tag, str):
+                continue
+            kt = local(k.tag)
+            if kt in ('title', 'desc', 'metadata') or k.get('display') == 'none':
+                continue
+            if k.get('clip-path') or k.get('mask') or k.get('filter'):
+                return None
+            sk = self.style_of(k, st)
+            Mk = mat_mul(M, parse_transform(k.get('transform')))
+            if kt == 'use':
+                tgt = self.defs.get(frag(k.get('{%s}href' % XLINK) or k.get('href')))
+                if tgt is None:
+                    continue
+                holder = etree.Element('{%s}g' % SVGNS)
+                cp = copy.deepcopy(tgt)
+                cp.tail = None
+                holder.append(cp)
+                reg = self.mask_paint(holder, mat_mul(Mk, (1, 0, 0, 1, num(k.get('x')), num(k.get('y')))), sk,
+                                      alpha, reg, depth + 1)
+            elif kt == 'g':
+                if sk['_opacity'] < 0.999:
+                    return None
+                reg = self.mask_paint(k, Mk, sk, alpha, reg, depth + 1)
+            elif kt in ('rect', 'circle', 'ellipse', 'path', 'polygon'):
+                if sk['_opacity'] < 0.999:
+                    return None
+                if sk.get('stroke', 'none') != 'none' and num(sk.get('stroke-width'), 1.0) > 0:
+                    return None
+                cov = self.coverage(sk.get('fill', '#000000'), num(sk.get('fill-opacity'), 1.0), alpha)
+                if cov is None:
+                    return None
+                if cov == 'none':
+                    continue
+                try:
+                    segs = self.shape_segs(k, kt)
+                except ValueError:
+                    return None
+                sc = math.sqrt(abs(Mk[0] * Mk[3] - Mk[1] * Mk[2])) or 1.0
+                rings = [[mat_apply(Mk, px, py) for px, py in pts] for pts, _ in flatten(segs, FLAT_TOL / sc)]
+                shape = ring_region(rings, sk.get('fill-rule', 'nonzero'))
+                reg = ('or', [reg, shape]) if cov == 1 else ('and', [reg, ('not', shape)])
+            else:
+                return None
+            if reg is None:
+                return None
+        return reg
+
+    def coverage(self, paint, opacity, alpha):
+        """How much a paint lets through in a mask: 1, 0, 'none' (paints nothing) or None (anything between)."""
+        if opacity < 0.999:
+            return 'none' if opacity <= 0 else None
+        gid = url_id(paint)
+        if gid:
+            g = self.defs.get(gid)
+            stops = self.stops_of(g) if g is not None and local(g.tag).endswith('Gradient') else []
+            if not stops:
+                return None
+            vals = {self.coverage('#' + c, a, alpha) for _, c, a in stops}
+            return vals.pop() if len(vals) == 1 else None
+        c = parse_color(paint)
+        if c is None:
+            return 'none'
+        if c[1] < 0.999:
+            return 'none' if c[1] <= 0 else None
+        if alpha:
+            return 1
+        return {'FFFFFF': 1, '000000': 0}.get(c[0].upper())
 
     def user_bbox(self, el, tag, M=(1.0, 0.0, 0.0, 1.0, 0.0, 0.0)):
         """Bounding box (x0, y0, x1, y1) of the geometry of el in its own user space (after M), or None."""
@@ -2809,7 +2937,7 @@ class Converter:
     def emit_group(self, el, st, M, depth):
         if el.get('clip-path') and url_id(el.get('clip-path')):
             self.stats['clip paths applied by cutting the geometry'] += 1
-        if el.get('mask'):
+        if el.get('mask') and st.get('_mask'):
             self.warn['mask dropped'] += 1
         if el.get('opacity') and num(el.get('opacity'), 1.0) < 0.999:
             self.approx['group opacity pushed down to children'] += 1
