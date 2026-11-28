@@ -6,6 +6,7 @@ linear and radial gradients and drop shadows become PowerPoint formats. Any pers
 retype it, move a shape or recolour it.
 
 python tools/svg2pptx_native.py out.pptx fig.svg [fig2.svg ...]
+python tools/svg2pptx_native.py --theme-color currentColor=tx1 out.pptx icon.svg   (that paint follows the theme)
 python tools/svg2pptx.py --native out.pptx fig.svg fig.png [fig2.svg fig2.png ...]    (same result, PNG not read)
 
 The figure is fitted inside the 16:9 slide (338.7 x 190.5 mm), centred and never stretched. A 16:9 figure fills it.
@@ -51,7 +52,9 @@ SCRIPT_AUTO = 0.66          # PowerPoint draws a run with a baseline shift at th
 INHERITED = ('fill', 'fill-opacity', 'stroke', 'stroke-opacity', 'stroke-width', 'stroke-linecap', 'stroke-linejoin',
              'stroke-dasharray', 'stroke-miterlimit', 'fill-rule', 'font-family', 'font-size', 'font-weight',
              'font-style', 'text-anchor', 'paint-order', 'letter-spacing', 'marker-start', 'marker-mid', 'marker-end',
-             'text-decoration', 'dominant-baseline', 'font-variant')
+             'text-decoration', 'dominant-baseline', 'font-variant', 'color')
+SCHEMES = ('bg1', 'tx1', 'bg2', 'tx2', 'accent1', 'accent2', 'accent3', 'accent4', 'accent5', 'accent6', 'hlink',
+           'folHlink', 'dk1', 'lt1', 'dk2', 'lt2')
 MARKED = ('path', 'line', 'polyline', 'polygon')     # the elements that draw markers (as browsers do)
 SKIP_TAGS = {'defs', 'clipPath', 'mask', 'marker', 'symbol', 'pattern', 'style', 'title', 'desc', 'metadata',
              'linearGradient', 'radialGradient', 'filter', 'script'}
@@ -139,6 +142,8 @@ def parse_color(v):
     v = v.strip()
     if not v or v in ('none', 'transparent'):
         return None
+    if v.startswith('scheme:'):
+        return v, 1.0       # a theme colour chosen by the caller (see Converter.theme)
     if v.startswith('#'):
         h = v[1:]
         if len(h) in (3, 4):
@@ -962,8 +967,21 @@ def rename(xml, name):
 
 # ---- the converter ---------------------------------------------------------------------------------------------
 class Converter:
-    def __init__(self, root, slide_part, slide_w, slide_h):
+    def __init__(self, root, slide_part, slide_w, slide_h, theme_colors=None):
         self.root = root
+        # theme_colors maps a colour (any SVG colour, or currentColor) to a theme colour name (tx1, accent1, ...):
+        # that paint is written as the theme colour, so the shape follows the deck's theme.
+        self.theme = {}
+        for k, v in (theme_colors or {}).items():
+            if v not in SCHEMES:
+                raise ValueError('unknown theme colour %r (one of %s)' % (v, ', '.join(SCHEMES)))
+            if k.strip().lower() == 'currentcolor':
+                self.theme['currentcolor'] = v
+            else:
+                c = parse_color(k)
+                if c is None:
+                    raise ValueError('not a colour: %r' % k)
+                self.theme[c[0]] = v
         self.slide_part = slide_part
         self.defs = {}
         for el in root.iter():
@@ -1018,6 +1036,12 @@ class Converter:
                     elif k == 'marker':
                         st['marker-start'] = st['marker-mid'] = st['marker-end'] = v.strip()
         for k in ('fill', 'stroke'):
+            own = style_prop(el, k) or el.get(k)
+            if own is not None:
+                st['_cc_' + k] = own.strip().lower() == 'currentcolor'
+            if st.get('_cc_' + k):
+                # currentColor takes the color property of the element that is painted (black by default)
+                st[k] = self.current_color(st)
             if st.get(k) in ('context-fill', 'context-stroke'):
                 # the paint of the element that uses the marker; outside a marker it is none
                 ctx = st.get('_ctx')
@@ -1029,8 +1053,21 @@ class Converter:
                 st['_' + a] = v
         return st
 
+    def current_color(self, st, color=None):
+        """The value of currentColor for an element with style st: its color property, or a theme colour."""
+        if 'currentcolor' in self.theme:
+            return 'scheme:' + self.theme['currentcolor']
+        c = color or st.get('color') or 'black'
+        return 'black' if c.strip().lower() == 'currentcolor' else c
+
     # -- fills and strokes
     def solid_xml(self, rgb, alpha):
+        scheme = rgb[7:] if rgb.startswith('scheme:') else self.theme.get(rgb)
+        if scheme:
+            self.stats['paints written as theme colours'] += 1
+            if alpha < 0.999:
+                return '<a:schemeClr val="%s"><a:alpha val="%d"/></a:schemeClr>' % (scheme, round(alpha * 100000))
+            return '<a:schemeClr val="%s"/>' % scheme
         if alpha < 0.999:
             return '<a:srgbClr val="%s"><a:alpha val="%d"/></a:srgbClr>' % (rgb, round(alpha * 100000))
         return '<a:srgbClr val="%s"/>' % rgb
@@ -1049,7 +1086,12 @@ class Converter:
                             if ':' in part:
                                 k, v = part.split(':', 1)
                                 css[k.strip()] = v.strip()
-                    col = parse_color(css.get('stop-color', s.get('stop-color', '#000000'))) or ('000000', 1.0)
+                    sc = css.get('stop-color', s.get('stop-color', '#000000'))
+                    if sc.strip().lower() == 'currentcolor':
+                        sc = next((a.get('color') for a in [s] + list(s.iterancestors()) if a.get('color')), 'black')
+                    col = parse_color(sc) or ('000000', 1.0)
+                    if col[0].startswith('scheme:'):
+                        col = ('000000', col[1])
                     o = num(css.get('offset', s.get('offset')), 0.0)
                     op = num(css.get('stop-opacity', s.get('stop-opacity')), 1.0)
                     o = max(0.0, min(1.0, o), out[-1][0] if out else 0.0)     # SVG: never before the stop before
@@ -1574,8 +1616,12 @@ class Converter:
             rs['italic'] = props['font-style'] in ('italic', 'oblique')
         if props.get('font-family'):
             rs['family'] = first_family(props['font-family'])
+        if props.get('color'):
+            rs['color'] = props['color']
         if props.get('fill'):
             rs['fill'] = props['fill']
+            if props['fill'].strip().lower() == 'currentcolor':
+                rs['fill'] = self.current_color({}, rs.get('color'))
         if props.get('letter-spacing'):
             rs['spc'] = num(props['letter-spacing'], 0.0)
         if props.get('text-decoration'):
@@ -2311,7 +2357,10 @@ class Converter:
         return None
 
     def convert(self):
-        return self.walk(self.root, self.m0, dict(self.base_style), 0)
+        # The root <svg> carries presentation attributes too (icon sets put fill, stroke and their widths there)
+        st = self.style_of(self.root, dict(self.base_style))
+        st['_opacity'] = self.base_style['_opacity'] * num(self.root.get('opacity'), 1.0)
+        return self.walk(self.root, self.m0, st, 0)
 
 
 def ln_size(ln, run):
@@ -2363,12 +2412,13 @@ def fit_box(fig_w, fig_h, slide_w, slide_h):
     return ((slide_w - w) // 2, (slide_h - h) // 2, w, h)
 
 
-def build_slide(prs, svg_path, report=True):
-    """Add one slide with the native objects of svg_path. Returns (stats, warnings, approximations)."""
+def build_slide(prs, svg_path, report=True, theme_colors=None):
+    """Add one slide with the native objects of svg_path. Returns (stats, warnings, approximations).
+    theme_colors: optional {colour or 'currentColor': theme colour name}, see Converter."""
     from pptx.oxml import parse_xml
     root = etree.parse(str(svg_path)).getroot()
     slide = prs.slides.add_slide(prs.slide_layouts[6])
-    conv = Converter(root, slide.part, prs.slide_width, prs.slide_height)
+    conv = Converter(root, slide.part, prs.slide_width, prs.slide_height, theme_colors)
     items = conv.convert()
     tree = slide.shapes._spTree
     for xml, _ in items:
@@ -2380,14 +2430,14 @@ def build_slide(prs, svg_path, report=True):
     return conv.stats, conv.warn, conv.approx
 
 
-def convert(out, svgs, quiet=False):
+def convert(out, svgs, quiet=False, theme_colors=None):
     from pptx import Presentation
     from pptx.util import Mm
     prs = Presentation()
     prs.slide_width, prs.slide_height = Mm(SLIDE_W_MM), Mm(SLIDE_H_MM)
     allres = []
     for i, svg in enumerate(svgs, 1):
-        stats, warn, approx = build_slide(prs, svg)
+        stats, warn, approx = build_slide(prs, svg, theme_colors=theme_colors)
         allres.append((stats, warn, approx))
         if not quiet:
             print('slide %d (%s): %s' % (i, Path(svg).name, ', '.join('%d %s' % (v, k) for k, v in stats.items())))
@@ -2401,12 +2451,20 @@ def convert(out, svgs, quiet=False):
     return allres
 
 
-def main(out, svgs):
-    return convert(out, svgs)
+def main(out, svgs, theme_colors=None):
+    return convert(out, svgs, theme_colors=theme_colors)
 
 
 if __name__ == '__main__':
     args = sys.argv[1:]
+    theme = {}
+    while '--theme-color' in args:
+        i = args.index('--theme-color')
+        if i + 1 >= len(args) or '=' not in args[i + 1]:
+            sys.exit('--theme-color takes COLOUR=THEME, e.g. currentColor=tx1 or #1f77b4=accent1')
+        k, v = args[i + 1].rsplit('=', 1)
+        theme[k] = v
+        del args[i:i + 2]
     if len(args) < 2:
         sys.exit(__doc__)
-    main(args[0], args[1:])
+    main(args[0], args[1:], theme)
