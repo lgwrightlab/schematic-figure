@@ -1044,6 +1044,80 @@ def region_covers(reg, rings, rule, lines):
     return True
 
 
+# PowerPoint blends the colours between two gradient stops in linear light (scRGB); SVG blends in sRGB unless the
+# gradient says color-interpolation="linearRGB". Between two stops of different colours PowerPoint is therefore
+# lighter in the middle (teal to yellow: sand instead of olive). Stops are added between them, at the sRGB colours,
+# until PowerPoint's blend between neighbours stays within BLEND_TOL levels of SVG's.
+BLEND_TOL = 2.0              # levels of 255, per channel
+BLEND_PAIR_CAP = 32          # parts one pair of stops may be cut into
+BLEND_TOTAL_CAP = 100        # stops in one gradient (the cap the stop code uses elsewhere)
+
+
+def srgb_to_linear(v):
+    v /= 255.0
+    return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+
+
+def linear_to_srgb(v):
+    v = max(0.0, min(1.0, v))
+    return 255.0 * (v * 12.92 if v <= 0.0031308 else 1.055 * v ** (1 / 2.4) - 0.055)
+
+
+def mix_rgb(c0, c1, f, linear=False):
+    """RRGGBB at f between c0 and c1, in sRGB, or in linear light."""
+    out = []
+    for i in (0, 2, 4):
+        a, b = int(c0[i:i + 2], 16), int(c1[i:i + 2], 16)
+        v = linear_to_srgb(srgb_to_linear(a) * (1 - f) + srgb_to_linear(b) * f) if linear else a * (1 - f) + b * f
+        out.append(max(0, min(255, int(round(v)))))
+    return '%02X%02X%02X' % tuple(out)
+
+
+def blend_error(c0, c1, n):
+    """The worst per-channel difference (levels) between SVG's sRGB ramp from c0 to c1 and PowerPoint's linear-light
+    blend between the n + 1 stops written along it at the sRGB colours."""
+    if c0.startswith('scheme:') or c1.startswith('scheme:'):
+        return 0.0
+    worst = 0.0
+    ws = [mix_rgb(c0, c1, k / float(n)) for k in range(n + 1)]
+    for k in range(n):
+        for u in (0.25, 0.5, 0.75):
+            f = (k + u) / n
+            for i in (0, 2, 4):
+                want = int(c0[i:i + 2], 16) * (1 - f) + int(c1[i:i + 2], 16) * f
+                a, b = int(ws[k][i:i + 2], 16), int(ws[k + 1][i:i + 2], 16)
+                got = linear_to_srgb(srgb_to_linear(a) * (1 - u) + srgb_to_linear(b) * u)
+                worst = max(worst, abs(got - want))
+    return worst
+
+
+def srgb_stops(stops):
+    """stops (pos, RRGGBB, alpha) with stops added between neighbours of different colours, so that PowerPoint's
+    linear-light blend follows SVG's sRGB one within BLEND_TOL. Alpha is blended linearly by both and needs nothing:
+    the added stops take the alpha SVG has there. Returns (stops, how many added, whether a cap stopped short)."""
+    need, short = [], False
+    for (p0, c0, _), (p1, c1, _) in zip(stops, stops[1:]):
+        n = 1
+        if p1 > p0 and c0 != c1:
+            while n < BLEND_PAIR_CAP and blend_error(c0, c1, n) > BLEND_TOL:
+                n += 1
+            short = short or blend_error(c0, c1, n) > BLEND_TOL
+        need.append(n)
+    extra = sum(n - 1 for n in need)
+    budget = BLEND_TOTAL_CAP - len(stops)
+    if extra > budget:
+        short = True
+        scale = max(0, budget) / float(extra)
+        need = [1 + int((n - 1) * scale) for n in need]
+    out = [stops[0]] if stops else []
+    for ((p0, c0, a0), (p1, c1, a1)), n in zip(zip(stops, stops[1:]), need):
+        for k in range(1, n):
+            f = k / float(n)
+            out.append((p0 + (p1 - p0) * f, mix_rgb(c0, c1, f), a0 + (a1 - a0) * f))
+        out.append((p1, c1, a1))
+    return out, len(out) - len(stops), short
+
+
 def thin_stops(stops, tol=1.0 / 255):
     """Drop the stops (pos, RRGGBB, alpha) whose colour lies on the straight line between the stops kept on either
     side, within tol per channel: a sampled gradient (one stop per few per cent) needs few of them."""
@@ -1493,7 +1567,9 @@ class Converter:
             g = self.defs.get(frag(href))
         return []
 
-    def color_at(self, stops, t):
+    def color_at(self, stops, t, linear=False):
+        """The colour (RRGGBB, alpha) of a gradient at t: sRGB interpolation, as SVG's default
+        color-interpolation, or linear light (linear=True, color-interpolation=linearRGB)."""
         if t <= stops[0][0]:
             return stops[0][1], stops[0][2]
         if t >= stops[-1][0]:
@@ -1501,8 +1577,7 @@ class Converter:
         for (o0, c0, a0), (o1, c1, a1) in zip(stops, stops[1:]):
             if o0 <= t <= o1:
                 f = 0.0 if o1 == o0 else (t - o0) / (o1 - o0)
-                rgb = ''.join('%02X' % round(int(c0[i:i + 2], 16) * (1 - f) + int(c1[i:i + 2], 16) * f) for i in (0, 2, 4))
-                return rgb, a0 * (1 - f) + a1 * f
+                return mix_rgb(c0, c1, f, linear), a0 * (1 - f) + a1 * f
         return stops[-1][1], stops[-1][2]
 
     def grad_attr(self, g, name):
@@ -1516,7 +1591,7 @@ class Converter:
             g = self.defs.get(frag(href))
         return None
 
-    def spread_stops(self, stops, t0, t1, spread, alpha_mul):
+    def spread_stops(self, stops, t0, t1, spread, alpha_mul, linear=False):
         """PowerPoint stops (gs elements) for the part t0..t1 of the gradient line, with spreadMethod spread. Each
         stop of the SVG gradient that falls inside lands where SVG puts it; the ends get the colour that SVG has there.
         None when reflect or repeat would need more stops than is reasonable."""
@@ -1530,7 +1605,7 @@ class Converter:
             elif spread == 'reflect':
                 t = t % 2.0
                 t = t if t <= 1.0 else 2.0 - t
-            return self.color_at(stops, t)
+            return self.color_at(stops, t, linear)
         marks = {t0, t1}
         if spread in ('reflect', 'repeat'):
             for k in range(int(math.floor(t0)) - 1, int(math.ceil(t1)) + 1):
@@ -1562,6 +1637,12 @@ class Converter:
             # more colour changes than PowerPoint is given: sample the gradient at 100 even positions
             self.approx['gradient with more than 100 stops: sampled at 100'] += 1
             out = [(k / 99.0,) + at(t0 + span * k / 99.0) for k in range(100)]
+        if not linear:
+            out, added, short = srgb_stops(out)
+            if added:
+                self.stats['gradients given in-between stops for sRGB blending'] += 1
+            if short:
+                self.approx['gradient blend: stop limit reached, colours between stops off by more than 2 levels'] += 1
         return ''.join('<a:gs pos="%d">%s</a:gs>' % (round(pos * 100000), self.solid_xml(c, a * alpha_mul))
                        for pos, c, a in out)
 
@@ -1592,6 +1673,10 @@ class Converter:
         if len(stops) == 1:
             return '<a:solidFill>%s</a:solidFill>' % self.solid_xml(stops[0][1], stops[0][2] * alpha_mul)
         units = self.grad_attr(g, 'gradientUnits') or 'objectBoundingBox'
+        # color-interpolation linearRGB is how PowerPoint blends: then no stop is added
+        ci = g.get('color-interpolation') or style_prop(g, 'color-interpolation') or self.grad_attr(
+            g, 'color-interpolation')
+        linear = ci == 'linearRGB'
         spread = self.grad_attr(g, 'spreadMethod') or 'pad'
         spread = spread if spread in ('reflect', 'repeat') else 'pad'
         gt = self.grad_attr(g, 'gradientTransform')
@@ -1633,10 +1718,10 @@ class Converter:
             if tmax - tmin < 1e-9 or math.hypot(nx, ny) == 0:
                 c = self.color_at(stops, min(1.0, max(0.0, tmin)))
                 return '<a:solidFill>%s</a:solidFill>' % self.solid_xml(c[0], c[1] * alpha_mul)
-            gs = self.spread_stops(stops, tmin, tmax, spread, alpha_mul)
+            gs = self.spread_stops(stops, tmin, tmax, spread, alpha_mul, linear)
             if gs is None:
                 self.warn['gradient spreadMethod %s with too many repeats: drawn as pad' % spread] += 1
-                gs = self.spread_stops(stops, tmin, tmax, 'pad', alpha_mul)
+                gs = self.spread_stops(stops, tmin, tmax, 'pad', alpha_mul, linear)
             angle = math.degrees(math.atan2(ny, nx)) % 360.0
             return ('<a:gradFill rotWithShape="1"><a:gsLst>%s</a:gsLst><a:lin ang="%d" scaled="0"/></a:gradFill>'
                     % (gs, round(angle * 60000) % 21600000))
@@ -1669,10 +1754,10 @@ class Converter:
         if P != F:
             self.approx['radial gradient: centre outside the shape, moved to its edge'] += 1
         R = max(math.hypot(P[0] - x, P[1] - y) for x, y in ((0, 0), (1, 0), (0, 1), (1, 1)))
-        gs = self.spread_stops(stops, 0.0, R / rho, spread, alpha_mul)
+        gs = self.spread_stops(stops, 0.0, R / rho, spread, alpha_mul, linear)
         if gs is None:
             self.warn['gradient spreadMethod %s with too many repeats: drawn as pad' % spread] += 1
-            gs = self.spread_stops(stops, 0.0, R / rho, 'pad', alpha_mul)
+            gs = self.spread_stops(stops, 0.0, R / rho, 'pad', alpha_mul, linear)
         l, t = round(P[0] * 100000), round(P[1] * 100000)
         return ('<a:gradFill rotWithShape="1"><a:gsLst>%s</a:gsLst><a:path path="circle"><a:fillToRect l="%d" t="%d" '
                 'r="%d" b="%d"/></a:path></a:gradFill>' % (gs, l, t, 100000 - l, 100000 - t))
