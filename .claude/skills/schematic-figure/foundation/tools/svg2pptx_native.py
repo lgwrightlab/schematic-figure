@@ -1012,7 +1012,16 @@ class Converter:
         return self.next_id
 
     def name_of(self, el, fallback):
-        for a in ('data-name', 'id', 'data-part', 'data-panel', 'data-role'):
+        """The name an object gets in PowerPoint's selection pane (and so in its animation list): what the SVG calls
+        the element. A label meant for people (data-name, Inkscape's label, aria-label, <title>) comes before the id."""
+        for a in ('data-name', '{http://www.inkscape.org/namespaces/inkscape}label', 'aria-label'):
+            v = el.get(a)
+            if v and v.strip():
+                return v.strip()
+        for ch in el:
+            if isinstance(ch.tag, str) and local(ch.tag) == 'title' and (ch.text or '').strip():
+                return ' '.join(ch.text.split())[:80]
+        for a in ('id', 'data-part', 'data-panel', 'data-role'):
             v = el.get(a)
             if v:
                 return v
@@ -1872,7 +1881,7 @@ class Converter:
             if how != 'inside':
                 self.warn['clip-path dropped (text partly clipped, drawn whole)'] += 1
         content = ' / '.join(''.join(r['text'] for r in ln['runs']) for ln in lines)
-        name = self.name_of(el, 'Text') if (el.get('data-name') or el.get('id')) else 'Text: ' + content[:40]
+        name = self.name_of(el, None) or 'Text: ' + content[:40]
         boxes = [self.text_box(name + ' (halo)' if back else name, back, csx, csy, W, H, rot)] if back else []
         boxes.append(self.text_box(name, front, csx, csy, W, H, rot))
         self.stats['text boxes'] += 1
