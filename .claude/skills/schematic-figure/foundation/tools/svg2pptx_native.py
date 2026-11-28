@@ -22,6 +22,7 @@ approx what is drawn close but not exact (patterns as a solid colour, group opac
 elliptical radial gradients, text on a curved path as straight text along the chord, ...).
 """
 import base64
+import colorsys
 import copy
 import io
 import math
@@ -68,12 +69,44 @@ MARKED = ('path', 'line', 'polyline', 'polygon')     # the elements that draw ma
 SKIP_TAGS = {'defs', 'clipPath', 'mask', 'marker', 'symbol', 'pattern', 'style', 'title', 'desc', 'metadata',
              'linearGradient', 'radialGradient', 'filter', 'script'}
 
-NAMED = {'black': '000000', 'white': 'FFFFFF', 'red': 'FF0000', 'green': '008000', 'blue': '0000FF',
-         'yellow': 'FFFF00', 'gray': '808080', 'grey': '808080', 'orange': 'FFA500', 'purple': '800080',
-         'cyan': '00FFFF', 'magenta': 'FF00FF', 'silver': 'C0C0C0', 'navy': '000080', 'teal': '008080',
-         'maroon': '800000', 'lime': '00FF00', 'olive': '808000', 'aqua': '00FFFF', 'fuchsia': 'FF00FF',
-         'brown': 'A52A2A', 'pink': 'FFC0CB', 'gold': 'FFD700', 'lightgray': 'D3D3D3', 'lightgrey': 'D3D3D3',
-         'darkgray': 'A9A9A9', 'darkgrey': 'A9A9A9', 'transparent': None}
+# The CSS colour keywords (CSS Color 4: the 147 SVG/X11 names and rebeccapurple)
+NAMED = dict(kv.split(':') for kv in """
+aliceblue:F0F8FF antiquewhite:FAEBD7 aqua:00FFFF aquamarine:7FFFD4 azure:F0FFFF beige:F5F5DC bisque:FFE4C4
+black:000000 blanchedalmond:FFEBCD blue:0000FF blueviolet:8A2BE2 brown:A52A2A burlywood:DEB887 cadetblue:5F9EA0
+chartreuse:7FFF00 chocolate:D2691E coral:FF7F50 cornflowerblue:6495ED cornsilk:FFF8DC crimson:DC143C cyan:00FFFF
+darkblue:00008B darkcyan:008B8B darkgoldenrod:B8860B darkgray:A9A9A9 darkgreen:006400 darkgrey:A9A9A9
+darkkhaki:BDB76B darkmagenta:8B008B darkolivegreen:556B2F darkorange:FF8C00 darkorchid:9932CC darkred:8B0000
+darksalmon:E9967A darkseagreen:8FBC8F darkslateblue:483D8B darkslategray:2F4F4F darkslategrey:2F4F4F
+darkturquoise:00CED1 darkviolet:9400D3 deeppink:FF1493 deepskyblue:00BFFF dimgray:696969 dimgrey:696969
+dodgerblue:1E90FF firebrick:B22222 floralwhite:FFFAF0 forestgreen:228B22 fuchsia:FF00FF gainsboro:DCDCDC
+ghostwhite:F8F8FF gold:FFD700 goldenrod:DAA520 gray:808080 grey:808080 green:008000 greenyellow:ADFF2F
+honeydew:F0FFF0 hotpink:FF69B4 indianred:CD5C5C indigo:4B0082 ivory:FFFFF0 khaki:F0E68C lavender:E6E6FA
+lavenderblush:FFF0F5 lawngreen:7CFC00 lemonchiffon:FFFACD lightblue:ADD8E6 lightcoral:F08080 lightcyan:E0FFFF
+lightgoldenrodyellow:FAFAD2 lightgray:D3D3D3 lightgreen:90EE90 lightgrey:D3D3D3 lightpink:FFB6C1
+lightsalmon:FFA07A lightseagreen:20B2AA lightskyblue:87CEFA lightslategray:778899 lightslategrey:778899
+lightsteelblue:B0C4DE lightyellow:FFFFE0 lime:00FF00 limegreen:32CD32 linen:FAF0E6 magenta:FF00FF maroon:800000
+mediumaquamarine:66CDAA mediumblue:0000CD mediumorchid:BA55D3 mediumpurple:9370DB mediumseagreen:3CB371
+mediumslateblue:7B68EE mediumspringgreen:00FA9A mediumturquoise:48D1CC mediumvioletred:C71585
+midnightblue:191970 mintcream:F5FFFA mistyrose:FFE4E1 moccasin:FFE4B5 navajowhite:FFDEAD navy:000080
+oldlace:FDF5E6 olive:808000 olivedrab:6B8E23 orange:FFA500 orangered:FF4500 orchid:DA70D6 palegoldenrod:EEE8AA
+palegreen:98FB98 paleturquoise:AFEEEE palevioletred:DB7093 papayawhip:FFEFD5 peachpuff:FFDAB9 peru:CD853F
+pink:FFC0CB plum:DDA0DD powderblue:B0E0E6 purple:800080 rebeccapurple:663399 red:FF0000 rosybrown:BC8F8F
+royalblue:4169E1 saddlebrown:8B4513 salmon:FA8072 sandybrown:F4A460 seagreen:2E8B57 seashell:FFF5EE
+sienna:A0522D silver:C0C0C0 skyblue:87CEEB slateblue:6A5ACD slategray:708090 slategrey:708090 snow:FFFAFA
+springgreen:00FF7F steelblue:4682B4 tan:D2B48C teal:008080 thistle:D8BFD8 tomato:FF6347 turquoise:40E0D0
+violet:EE82EE wheat:F5DEB3 white:FFFFFF whitesmoke:F5F5F5 yellow:FFFF00 yellowgreen:9ACD32
+""".split())
+# CSS system colours, as browsers draw them on a light page
+SYSTEM = {'canvas': 'FFFFFF', 'canvastext': '000000', 'linktext': '0000EE', 'visitedtext': '551A8B',
+          'activetext': 'FF0000', 'buttonface': 'F0F0F0', 'buttontext': '000000', 'buttonborder': '767676',
+          'field': 'FFFFFF', 'fieldtext': '000000', 'highlight': '3399FF', 'highlighttext': 'FFFFFF',
+          'selecteditem': '3399FF', 'selecteditemtext': 'FFFFFF', 'mark': 'FFFF00', 'marktext': '000000',
+          'graytext': '808080', 'accentcolor': '0075FF', 'accentcolortext': 'FFFFFF', 'window': 'FFFFFF',
+          'windowtext': '000000', 'windowframe': '646464', 'buttonshadow': 'A0A0A0', 'threeddarkshadow': '696969',
+          'buttonhighlight': 'FFFFFF', 'menu': 'F0F0F0', 'menutext': '000000', 'infobackground': 'FFFFE1',
+          'infotext': '000000', 'scrollbar': 'C8C8C8', 'background': '6363CE', 'captiontext': '000000'}
+# Paints parse_color could not read, counted by the converter (never drawn as black)
+UNKNOWN_PAINT = Counter()
 
 
 # ---- small helpers ---------------------------------------------------------------------------------------------
@@ -145,35 +178,52 @@ def decompose(m):
 
 
 def parse_color(v):
-    """Return (RRGGBB, alpha) or None for none/transparent. alpha in 0..1."""
+    """Return (RRGGBB, alpha) or None for none/transparent. alpha in 0..1. A value it cannot read is None too, and is
+    counted in UNKNOWN_PAINT (the converter reports it in warn)."""
     if v is None:
         return None
     v = v.strip()
-    if not v or v in ('none', 'transparent'):
+    low = v.lower()
+    if not v or low in ('none', 'transparent'):
         return None
     if v.startswith('scheme:'):
         return v, 1.0       # a theme colour chosen by the caller (see Converter.theme)
+    if low.startswith('url('):
+        return None         # a paint server, read by the caller
     if v.startswith('#'):
         h = v[1:]
-        if len(h) in (3, 4):
-            h = ''.join(c * 2 for c in h)
-        if len(h) == 8:
-            return h[:6].upper(), int(h[6:], 16) / 255.0
-        if len(h) == 6:
-            return h.upper(), 1.0
+        if re.match(r'^[0-9a-fA-F]+$', h) and len(h) in (3, 4, 6, 8):
+            if len(h) in (3, 4):
+                h = ''.join(c * 2 for c in h)
+            return h[:6].upper(), (int(h[6:], 16) / 255.0 if len(h) == 8 else 1.0)
+        UNKNOWN_PAINT[v] += 1
         return None
-    m = re.match(r'rgba?\(([^)]*)\)', v)
+    m = re.match(r'^(rgba?|hsla?)\(([^)]*)\)$', low)
     if m:
-        parts = [p.strip() for p in m.group(1).replace('/', ',').split(',')]
-        rgb = []
-        for p in parts[:3]:
-            rgb.append(round(float(p[:-1]) * 2.55) if p.endswith('%') else round(float(p)))
-        a = float(parts[3]) if len(parts) > 3 else 1.0
-        return '%02X%02X%02X' % tuple(max(0, min(255, c)) for c in rgb), a
-    c = NAMED.get(v.lower(), 'MISSING')
-    if c == 'MISSING':
-        return ('000000', 1.0)
-    return (c, 1.0) if c else None
+        parts = [q for q in re.split(r'[\s,/]+', m.group(2).strip()) if q]
+        try:
+            if len(parts) < 3:
+                raise ValueError(v)
+            a = 1.0
+            if len(parts) > 3:
+                a = float(parts[3][:-1]) / 100.0 if parts[3].endswith('%') else float(parts[3])
+            if m.group(1).startswith('rgb'):
+                rgb = [float(q[:-1]) * 2.55 if q.endswith('%') else float(q) for q in parts[:3]]
+            else:
+                hue = (parse_angle(parts[0]) if parts[0][-1].isalpha() else math.radians(float(parts[0])))
+                h_ = (math.degrees(hue) % 360.0) / 360.0
+                s_ = float(parts[1].rstrip('%')) / 100.0
+                l_ = float(parts[2].rstrip('%')) / 100.0
+                rgb = [c * 255 for c in colorsys.hls_to_rgb(h_, l_, s_)]
+            return '%02X%02X%02X' % tuple(max(0, min(255, int(round(c)))) for c in rgb), max(0.0, min(1.0, a))
+        except (ValueError, TypeError, IndexError):
+            UNKNOWN_PAINT[v] += 1
+            return None
+    c = NAMED.get(low) or SYSTEM.get(low)
+    if c:
+        return c, 1.0
+    UNKNOWN_PAINT[v] += 1
+    return None
 
 
 def style_prop(el, name):
@@ -1142,6 +1192,7 @@ class Converter:
         self.warn = Counter()
         self.approx = Counter()
         apply_css(root, self.warn)
+        UNKNOWN_PAINT.clear()
         self.base_style = {'fill': '#000000', '_opacity': 1.0, 'font-family': 'Arial', 'font-size': '12'}
         self._in_marker = set()
         vb = root.get('viewBox')
@@ -1183,7 +1234,7 @@ class Converter:
         st = dict(parent)
         for a in INHERITED:
             v = el.get(a)
-            if v is not None:
+            if v is not None and v.strip() != 'inherit':
                 st[a] = v.strip()
         css = el.get('style')
         if css:
@@ -1191,7 +1242,7 @@ class Converter:
                 if ':' in part:
                     k, v = part.split(':', 1)
                     k = k.strip()
-                    if k in INHERITED:
+                    if k in INHERITED and v.strip() != 'inherit':
                         st[k] = v.strip()
                     elif k == 'marker':
                         st['marker-start'] = st['marker-mid'] = st['marker-end'] = v.strip()
@@ -1830,7 +1881,7 @@ class Converter:
             rs['family'] = first_family(props['font-family'])
         if props.get('color'):
             rs['color'] = props['color']
-        if props.get('fill'):
+        if props.get('fill') and props['fill'].strip() != 'inherit':
             rs['fill'] = props['fill']
             if props['fill'].strip().lower() == 'currentcolor':
                 rs['fill'] = self.current_color({}, rs.get('color'))
@@ -2686,6 +2737,8 @@ def build_slide(prs, svg_path, report=True, theme_colors=None):
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     conv = Converter(root, slide.part, prs.slide_width, prs.slide_height, theme_colors)
     items = conv.convert()
+    for v, n in UNKNOWN_PAINT.items():
+        conv.warn['paint: unknown colour %s' % v] += n
     tree = slide.shapes._spTree
     for xml, _ in items:
         tree.append(parse_xml('<p:wrap %s>%s</p:wrap>' % (NS_DECL, xml))[0])
