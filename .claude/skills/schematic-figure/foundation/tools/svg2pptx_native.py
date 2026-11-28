@@ -40,7 +40,6 @@ SLIDE_W_MM, SLIDE_H_MM = 338.7, 190.5
 EMU_MM = 36000
 EMU_PT = 12700
 MAX_GROUP_DEPTH = 3          # a deeper group is flattened into its parent
-RADIAL_SCALE = 0.7071        # PowerPoint's circular gradient ends at the box corner, SVG's at radius r
 # Text calibration, measured in PowerPoint for Mac: with 100 % line spacing the first baseline lies 0.9766 sizes
 # below the box top, and a change of the spacing by p moves it by 0.3825 sizes per unit of p.
 BASE_ASC = 0.9766
@@ -1040,7 +1039,8 @@ class Converter:
                     col = parse_color(css.get('stop-color', s.get('stop-color', '#000000'))) or ('000000', 1.0)
                     o = num(css.get('offset', s.get('offset')), 0.0)
                     op = num(css.get('stop-opacity', s.get('stop-opacity')), 1.0)
-                    out.append((max(0.0, min(1.0, o)), col[0], col[1] * op))
+                    o = max(0.0, min(1.0, o), out[-1][0] if out else 0.0)     # SVG: never before the stop before
+                    out.append((o, col[0], col[1] * op))
                 return out
             href = g.get('{%s}href' % XLINK) or g.get('href')
             g = self.defs.get(href[1:]) if href and href.startswith('#') else None
@@ -1058,8 +1058,65 @@ class Converter:
                 return rgb, a0 * (1 - f) + a1 * f
         return stops[-1][1], stops[-1][2]
 
+    def grad_attr(self, g, name):
+        """An attribute of a gradient, or of the gradients it refers to with href (SVG inherits them)."""
+        seen = set()
+        while g is not None and id(g) not in seen:
+            seen.add(id(g))
+            if g.get(name) is not None:
+                return g.get(name)
+            href = g.get('{%s}href' % XLINK) or g.get('href')
+            g = self.defs.get(href[1:]) if href and href.startswith('#') else None
+        return None
+
+    def spread_stops(self, stops, t0, t1, spread, alpha_mul):
+        """PowerPoint stops (gs elements) for the part t0..t1 of the gradient line, with spreadMethod spread. Each
+        stop of the SVG gradient that falls inside lands where SVG puts it; the ends get the colour that SVG has there.
+        None when reflect or repeat would need more stops than is reasonable."""
+        span = t1 - t0
+        if spread in ('reflect', 'repeat') and span > 40:
+            return None
+
+        def at(t):
+            if spread == 'repeat':
+                t -= math.floor(t)
+            elif spread == 'reflect':
+                t = t % 2.0
+                t = t if t <= 1.0 else 2.0 - t
+            return self.color_at(stops, t)
+        marks = {t0, t1}
+        if spread in ('reflect', 'repeat'):
+            for k in range(int(math.floor(t0)) - 1, int(math.ceil(t1)) + 1):
+                for o, _, _ in stops:
+                    marks.add(k + (1.0 - o if spread == 'reflect' and k % 2 else o))
+                marks.add(float(k))
+        else:
+            marks.update(o for o, _, _ in stops)
+        eps = 1e-9 * max(1.0, abs(t0), abs(t1))
+        out = []
+        for m in sorted(x for x in marks if t0 <= x <= t1):
+            pos = (m - t0) / span
+            if spread == 'pad':
+                # a hard stop (two stops at one offset) gives two PowerPoint stops at one position
+                same = [x for x in stops if abs(x[0] - m) <= eps]
+                sides = [(same[0][1], same[0][2]), (same[-1][1], same[-1][2])] if len(same) > 1 else [at(m)]
+            else:
+                # the colour just before and just after the mark: a jump where a repeat starts again
+                sides = [at(m - eps) if m > t0 else at(m), at(m + eps) if m < t1 else at(m)]
+            for c, a in sides:
+                item = (pos, c, a)
+                if not out or out[-1] != item:
+                    out.append(item)
+        if len(out) > 100:
+            return None
+        return ''.join('<a:gs pos="%d">%s</a:gs>' % (round(pos * 100000), self.solid_xml(c, a * alpha_mul))
+                       for pos, c, a in out)
+
     def grad_xml(self, gid, alpha_mul, geo):
-        """Return a <a:gradFill> for the gradient gid, or None. geo describes the shape box in slide EMU."""
+        """Return a <a:gradFill> for the gradient gid, or None. geo describes the shape box in slide EMU.
+        The gradient's own space (gradientUnits, gradientTransform, href) is mapped onto the shape's unrotated box.
+        A linear gradient becomes PowerPoint's angle (the direction in which the colour changes, in the box) and stops
+        placed where SVG puts the colours along it; PowerPoint spans the box corners, so end stops are added."""
         g = self.defs.get(gid)
         if g is None:
             self.warn['gradient: unknown id'] += 1
@@ -1081,78 +1138,91 @@ class Converter:
             return None
         if len(stops) == 1:
             return '<a:solidFill>%s</a:solidFill>' % self.solid_xml(stops[0][1], stops[0][2] * alpha_mul)
-        if g.get('gradientTransform'):
-            self.approx['gradientTransform ignored'] += 1
-        units = g.get('gradientUnits', 'objectBoundingBox')
+        units = self.grad_attr(g, 'gradientUnits') or 'objectBoundingBox'
+        spread = self.grad_attr(g, 'spreadMethod') or 'pad'
+        spread = spread if spread in ('reflect', 'repeat') else 'pad'
+        gt = self.grad_attr(g, 'gradientTransform')
         ux0, uy0, uw, uh = geo['ubox']
-        M = geo['M']
-        # Local frame of the shape: undo the rotation about the box centre, then measure from the box corner.
+        if units == 'objectBoundingBox' and (uw <= 0 or uh <= 0):
+            return None                 # SVG does not paint a bounding-box gradient on a shape with no area
+        # gradient space -> user space -> slide -> the shape's unrotated box, measured from its corner
+        A = parse_transform(gt)
+        if units == 'objectBoundingBox':
+            A = mat_mul((uw, 0.0, 0.0, uh, ux0, uy0), A)
         bx, by, bw, bh, rot = geo['x'], geo['y'], geo['w'], geo['h'], geo['rot']
-        ccx, ccy = bx + bw / 2.0, by + bh / 2.0
         cr, sr = math.cos(-rot), math.sin(-rot)
-
-        def to_local(ux, uy):
-            if units == 'objectBoundingBox':
-                ux, uy = ux0 + ux * uw, uy0 + uy * uh
-            sx_, sy_ = mat_apply(M, ux, uy)
-            dx, dy = sx_ - ccx, sy_ - ccy
-            return (cr * dx - sr * dy + bw / 2.0, sr * dx + cr * dy + bh / 2.0)
+        to_box = mat_mul((cr, sr, -sr, cr, bw / 2.0, bh / 2.0), (1.0, 0.0, 0.0, 1.0, -(bx + bw / 2.0), -(by + bh / 2.0)))
+        A = mat_mul(mat_mul(to_box, geo['M']), A)
+        Ai = mat_inv(A)
+        if Ai is None:
+            c = stops[-1]
+            return '<a:solidFill>%s</a:solidFill>' % self.solid_xml(c[1], c[2] * alpha_mul)
+        if gt:
+            self.stats['gradient transforms applied'] += 1
 
         def getn(name, default):
-            v = g.get(name)
-            if v is None:
-                return default
-            x = num(v, default)
-            return x
+            return num(self.grad_attr(g, name), default)
 
-        gs = []
         if kind == 'linearGradient':
-            p1 = to_local(getn('x1', 0.0), getn('y1', 0.0))
-            p2 = to_local(getn('x2', 1.0), getn('y2', 0.0))
-            dx, dy = p2[0] - p1[0], p2[1] - p1[1]
+            x1, y1, x2, y2 = getn('x1', 0.0), getn('y1', 0.0), getn('x2', 1.0), getn('y2', 0.0)
+            dx, dy = x2 - x1, y2 - y1
             dd = dx * dx + dy * dy
-            if dd < 1e-9:
+            if dd < 1e-18:
                 c = stops[-1]
                 return '<a:solidFill>%s</a:solidFill>' % self.solid_xml(c[1], c[2] * alpha_mul)
-            ts = [((cx_ - p1[0]) * dx + (cy_ - p1[1]) * dy) / dd for cx_, cy_ in ((0, 0), (bw, 0), (0, bh), (bw, bh))]
+            # t(q) = ((A^-1 q - p1) . d) / |d|^2 on the box; its gradient n is the direction PowerPoint needs
+            nx, ny = (Ai[0] * dx + Ai[1] * dy) / dd, (Ai[2] * dx + Ai[3] * dy) / dd
+            ts = []
+            for qx, qy in ((0, 0), (bw, 0), (0, bh), (bw, bh)):
+                px, py = mat_apply(Ai, qx, qy)
+                ts.append(((px - x1) * dx + (py - y1) * dy) / dd)
             tmin, tmax = min(ts), max(ts)
-            span = tmax - tmin
-            if span < 1e-9:
-                c = stops[-1]
-                return '<a:solidFill>%s</a:solidFill>' % self.solid_xml(c[1], c[2] * alpha_mul)
-            pts = [(0.0,) + self.color_at(stops, tmin)]
-            for o, c, a in stops:
-                pos = (o - tmin) / span
-                if 0.0 < pos < 1.0:
-                    pts.append((pos, c, a))
-            pts.append((1.0,) + self.color_at(stops, tmax))
-            angle = math.degrees(math.atan2(dy, dx)) % 360.0
-            for pos, c, a in pts:
-                gs.append('<a:gs pos="%d">%s</a:gs>' % (round(pos * 100000), self.solid_xml(c, a * alpha_mul)))
+            if tmax - tmin < 1e-9 or math.hypot(nx, ny) == 0:
+                c = self.color_at(stops, min(1.0, max(0.0, tmin)))
+                return '<a:solidFill>%s</a:solidFill>' % self.solid_xml(c[0], c[1] * alpha_mul)
+            gs = self.spread_stops(stops, tmin, tmax, spread, alpha_mul)
+            if gs is None:
+                self.warn['gradient spreadMethod %s with too many repeats: drawn as pad' % spread] += 1
+                gs = self.spread_stops(stops, tmin, tmax, 'pad', alpha_mul)
+            angle = math.degrees(math.atan2(ny, nx)) % 360.0
             return ('<a:gradFill rotWithShape="1"><a:gsLst>%s</a:gsLst><a:lin ang="%d" scaled="0"/></a:gradFill>'
-                    % (''.join(gs), round(angle * 60000)))
-        # radial
-        cxf, cyf = getn('cx', 0.5), getn('cy', 0.5)
-        rf = getn('r', 0.5)
-        fxf, fyf = getn('fx', cxf), getn('fy', cyf)
-        if units != 'objectBoundingBox':
-            def frac(x, y):
-                return ((x - ux0) / uw if uw else 0.5, (y - uy0) / uh if uh else 0.5)
-            cxf, cyf = frac(cxf, cyf)
-            fxf, fyf = frac(fxf, fyf)
-            rf = rf / uw if uw else 0.5
-        # PowerPoint draws the circle from the focus (fillToRect) out to the box. Scale the stops by r.
-        scale = rf / RADIAL_SCALE
-        pts = []
-        for o, c, a in stops:
-            pts.append((min(1.0, o * scale), c, a))
-        if pts[-1][0] < 1.0:
-            pts.append((1.0, pts[-1][1], pts[-1][2]))
-        for pos, c, a in pts:
-            gs.append('<a:gs pos="%d">%s</a:gs>' % (round(pos * 100000), self.solid_xml(c, a * alpha_mul)))
-        l, t = round(max(0.0, min(1.0, fxf)) * 100000), round(max(0.0, min(1.0, fyf)) * 100000)
-        return ('<a:gradFill rotWithShape="1"><a:gsLst>%s</a:gsLst><a:path path="circle"><a:fillToRect l="%d" t="%d" r="%d" b="%d"/></a:path></a:gradFill>'
-                % (''.join(gs), l, t, 100000 - l, 100000 - t))
+                    % (gs, round(angle * 60000) % 21600000))
+        # radial. PowerPoint's circle path grows from the focus (fillToRect) and reaches 100 % at the box corner
+        # farthest from it, in box fractions (so it stretches with the box, like SVG's bounding-box units).
+        cx, cy, r = getn('cx', 0.5), getn('cy', 0.5), getn('r', 0.5)
+        fx, fy = getn('fx', cx), getn('fy', cy)
+        if r <= 0:
+            c = stops[-1]
+            return '<a:solidFill>%s</a:solidFill>' % self.solid_xml(c[1], c[2] * alpha_mul)
+        N = mat_mul((1.0 / bw if bw else 1.0, 0.0, 0.0, 1.0 / bh if bh else 1.0, 0.0, 0.0), A)
+        C = mat_apply(N, cx, cy)
+        F = mat_apply(N, fx, fy)
+        # the circle of radius r becomes an ellipse in box fractions: its semi-axes are the singular values of r * N
+        a, b, c_, d = N[0] * r, N[1] * r, N[2] * r, N[3] * r
+        p_ = (a * a + b * b + c_ * c_ + d * d) / 2.0
+        q_ = math.sqrt(max(0.0, p_ * p_ - (a * d - b * c_) ** 2))
+        s1, s2 = math.sqrt(p_ + q_), math.sqrt(max(0.0, p_ - q_))
+        rho = math.sqrt(s1 * s2)
+        if rho <= 0:
+            c = stops[-1]
+            return '<a:solidFill>%s</a:solidFill>' % self.solid_xml(c[1], c[2] * alpha_mul)
+        if s1 > 1.02 * s2:
+            self.approx['radial gradient: elliptical, drawn as a circle of the same area'] += 1
+        if math.hypot(F[0] - C[0], F[1] - C[1]) > 0.02 * rho:
+            self.approx['radial gradient: focal point away from the centre, drawn from the focus'] += 1
+        if num(self.grad_attr(g, 'fr'), 0.0) > 0:
+            self.approx['radial gradient: focal radius ignored'] += 1
+        P = (min(1.0, max(0.0, F[0])), min(1.0, max(0.0, F[1])))
+        if P != F:
+            self.approx['radial gradient: centre outside the shape, moved to its edge'] += 1
+        R = max(math.hypot(P[0] - x, P[1] - y) for x, y in ((0, 0), (1, 0), (0, 1), (1, 1)))
+        gs = self.spread_stops(stops, 0.0, R / rho, spread, alpha_mul)
+        if gs is None:
+            self.warn['gradient spreadMethod %s with too many repeats: drawn as pad' % spread] += 1
+            gs = self.spread_stops(stops, 0.0, R / rho, 'pad', alpha_mul)
+        l, t = round(P[0] * 100000), round(P[1] * 100000)
+        return ('<a:gradFill rotWithShape="1"><a:gsLst>%s</a:gsLst><a:path path="circle"><a:fillToRect l="%d" t="%d" '
+                'r="%d" b="%d"/></a:path></a:gradFill>' % (gs, l, t, 100000 - l, 100000 - t))
 
     def fill_xml(self, st, geo, closed=True):
         v = st.get('fill', '#000000')
