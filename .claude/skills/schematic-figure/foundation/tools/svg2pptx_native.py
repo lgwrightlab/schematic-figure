@@ -752,7 +752,23 @@ def ring_region(rings, rule='nonzero'):
         if len(r) >= 3:
             out.append(r)
     boxes = [(min(p[0] for p in r), min(p[1] for p in r), max(p[0] for p in r), max(p[1] for p in r)) for r in out]
-    return ('rings', out, 'evenodd' if rule == 'evenodd' else 'nonzero', boxes)
+    # The edges sorted into horizontal bands, so that a point test reads only the edges at its height.
+    edges = [(r[i], r[(i + 1) % len(r)]) for r in out for i in range(len(r))]
+    if edges:
+        ylo, yhi = min(b[1] for b in boxes), max(b[3] for b in boxes)
+        nb = max(1, min(4096, int(math.sqrt(len(edges)))))
+        bh = (yhi - ylo) / nb or 1.0
+        bands = [[] for _ in range(nb)]
+        for a, b in edges:
+            if a[1] == b[1]:
+                continue                # a horizontal edge never crosses the ray
+            lo, hi = min(a[1], b[1]), max(a[1], b[1])
+            for k in range(max(0, int((lo - ylo) / bh)), min(nb - 1, int((hi - ylo) / bh)) + 1):
+                bands[k].append((a, b))
+        index = (ylo, bh, bands)
+    else:
+        index = (0.0, 1.0, [[]])
+    return ('rings', out, 'evenodd' if rule == 'evenodd' else 'nonzero', boxes, index)
 
 
 def region_rings(reg):
@@ -769,12 +785,10 @@ def region_has(reg, p):
         return any(region_has(r, p) for r in reg[1])
     x, y = p
     w = 0
-    for ring, (x0, y0, x1, y1) in zip(reg[1], reg[3]):
-        if y < y0 or y > y1 or x > x1:
-            continue
-        n = len(ring)
-        for i in range(n):
-            a, b = ring[i], ring[(i + 1) % n]
+    ylo, bh, bands = reg[4]
+    k = int((y - ylo) / bh) if bh else 0
+    if 0 <= k < len(bands) or k == len(bands):
+        for a, b in bands[min(k, len(bands) - 1)]:
             if a[1] <= y < b[1]:
                 if (b[0] - a[0]) * (y - a[1]) - (x - a[0]) * (b[1] - a[1]) > 0:
                     w += 1
@@ -1007,11 +1021,13 @@ def ring_area(r):
     return 0.5 * sum(r[i][0] * r[(i + 1) % len(r)][1] - r[(i + 1) % len(r)][0] * r[i][1] for i in range(len(r)))
 
 
-def rings_may_differ(rings, limit=4000):
+def rings_may_differ(rings, limit=40000):
     """False when the nonzero and evenodd rules surely fill the same area: one ring that does not cross itself, or
-    rings whose boxes do not overlap. Rings with more than limit points are not examined (also False)."""
-    if sum(len(r) for r in rings) > limit or not rings:
+    rings whose boxes do not overlap. None when the rings have more than limit points and are not examined."""
+    if not rings:
         return False
+    if sum(len(r) for r in rings) > limit:
+        return None
     boxes = [(min(p[0] for p in r), min(p[1] for p in r), max(p[0] for p in r), max(p[1] for p in r)) for r in rings]
     for i in range(len(boxes)):
         for j in range(i):
@@ -1676,8 +1692,6 @@ class Converter:
                '<a:pathLst><a:path w="%d" h="%d">%s</a:path></a:pathLst></a:custGeom>%s%s%s</p:spPr></p:sp>'
                % (round(x0), round(y0), round(W), round(H), round(W), round(H), ''.join(parts), fill,
                   self.line_xml(st, scale, geo), eff))
-        if st.get('fill-rule') == 'evenodd' and not st.get('_rule_checked'):
-            self.approx['fill-rule evenodd: PowerPoint decides holes'] += 1
         self.stats['shapes'] += 1
         return xml, (x0, y0, x1, y1)
 
@@ -2455,7 +2469,7 @@ class Converter:
             for r in fill_rings:
                 r = [mat_apply(inv, x, y) for x, y in r]
                 fsegs += [('M', r[0])] + [('L', q) for q in r[1:]] + [('Z',)]
-            s2 = dict(st, _rule_checked=True)
+            s2 = dict(st)
             s2['stroke'] = 'none'
             r = self.emit_segments(el, s2, M, fsegs, ubox_ref=ubox)
             if r:
@@ -2478,25 +2492,29 @@ class Converter:
         return self.wrap_group(items, self.name_of(el, tag) + ' (clipped)')
 
     def emit_filled(self, el, st, M, segs):
-        """A path, polygon or polyline. When its subpaths overlap or it crosses itself, the nonzero and evenodd rules
-        can fill different areas, and PowerPoint has no fill-rule. Then the fill is rebuilt as rings that give the
-        SVG area under any rule (a freeform with no stroke), and the stroke is drawn from the original path above."""
+        """A path, polygon or polyline. PowerPoint fills a freeform with several subpaths by even-odd alternation,
+        whatever their winding (PowerPoint for Mac 16.115, as LibreOffice), so an evenodd path is drawn exactly as
+        it is. A nonzero path whose subpaths overlap or that crosses itself can fill more than that: then the fill
+        is rebuilt as rings that bound the SVG area (a freeform with no stroke), and the stroke is drawn from the
+        original path above."""
         has_fill = parse_color(st.get('fill', '#000000')) is not None or url_id(st.get('fill', ''))
-        if not has_fill:
+        if not has_fill or st.get('fill-rule', 'nonzero') == 'evenodd':
             return self.emit_segments(el, st, M, segs)
         tsegs = [s if s[0] == 'Z' else (s[0],) + tuple(mat_apply(M, *p) for p in s[1:]) for s in segs]
         rings = [pts for pts, _ in flatten(tsegs) if len(pts) >= 3]
-        if not rings_may_differ(rings):
-            st = dict(st, _rule_checked=True)
+        may = rings_may_differ(rings)
+        if may is None:
+            self.approx['fill-rule nonzero: path too large to check, overlaps drawn even-odd'] += 1
+        if not may:
             return self.emit_segments(el, st, M, segs)
-        rule = st.get('fill-rule', 'nonzero')
+        rule = 'nonzero'
         res = {}
         for r in ('nonzero', 'evenodd'):
             res[r] = boolean_rings(ring_region(rings, r))
         if not (res['nonzero'][1] and res['evenodd'][1]):
+            self.approx['fill-rule nonzero: overlaps could not be checked, drawn even-odd'] += 1
             return self.emit_segments(el, st, M, segs)
         a_nz, a_eo = (sum(abs(ring_area(q)) for q in res[r][0]) for r in ('nonzero', 'evenodd'))
-        st = dict(st, _rule_checked=True)
         if abs(a_nz - a_eo) <= 1e-6 * max(a_nz, 1.0):
             return self.emit_segments(el, st, M, segs)
         inv = mat_inv(M)
