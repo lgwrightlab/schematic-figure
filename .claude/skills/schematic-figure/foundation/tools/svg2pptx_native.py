@@ -31,6 +31,7 @@ import re
 import sys
 from collections import Counter
 from pathlib import Path
+from urllib.parse import unquote
 from xml.sax.saxutils import escape, quoteattr
 
 from lxml import etree
@@ -379,7 +380,15 @@ def parse_font(v):
 
 def url_id(v):
     m = re.match(r'\s*url\(\s*[\'"]?#([^)\'"]+)[\'"]?\s*\)', v or '')
-    return m.group(1) if m else None
+    return frag('#' + m.group(1)) if m else None
+
+
+def frag(href):
+    """The id that a local reference (#id) names, or None. A fragment is percent-encoded UTF-8 in a URL (Illustrator
+    writes non-ASCII layer names that way: #%E5%90%8D...), while the id attribute holds the text itself."""
+    if not href or not href.strip().startswith('#'):
+        return None
+    return unquote(href.strip()[1:], encoding='utf-8', errors='replace').strip() or None
 
 
 # ---- font metrics (width only; the line pitch of PowerPoint does not depend on the font) -----------------------
@@ -1175,8 +1184,8 @@ class Converter:
         self.slide_part = slide_part
         self.defs = {}
         for el in root.iter():
-            if isinstance(el.tag, str) and el.get('id'):
-                self.defs[el.get('id')] = el
+            if isinstance(el.tag, str) and el.get('id') and el.get('id').strip():
+                self.defs.setdefault(el.get('id').strip(), el)
         self.next_id = 2
         self.stats = Counter()
         self.warn = Counter()
@@ -1306,7 +1315,7 @@ class Converter:
                     out.append((o, col[0], col[1] * op))
                 return out
             href = g.get('{%s}href' % XLINK) or g.get('href')
-            g = self.defs.get(href[1:]) if href and href.startswith('#') else None
+            g = self.defs.get(frag(href))
         return []
 
     def color_at(self, stops, t):
@@ -1329,7 +1338,7 @@ class Converter:
             if g.get(name) is not None:
                 return g.get(name)
             href = g.get('{%s}href' % XLINK) or g.get('href')
-            g = self.defs.get(href[1:]) if href and href.startswith('#') else None
+            g = self.defs.get(frag(href))
         return None
 
     def spread_stops(self, stops, t0, t1, spread, alpha_mul):
@@ -2210,7 +2219,7 @@ class Converter:
         """Straight text along the chord of the path (PowerPoint has no text on a path)."""
         self.approx['textPath -> straight text along the chord'] += 1
         href = tp.get('{%s}href' % XLINK) or tp.get('href') or ''
-        pth = self.defs.get(href[1:]) if href.startswith('#') else None
+        pth = self.defs.get(frag(href))
         st = dict(st)
         if tp.get('text-anchor'):
             st['text-anchor'] = tp.get('text-anchor')
@@ -2326,7 +2335,7 @@ class Converter:
             src = k
             if kt == 'use':
                 href = k.get('{%s}href' % XLINK) or k.get('href') or ''
-                src = self.defs.get(href[1:]) if href.startswith('#') else None
+                src = self.defs.get(frag(href))
                 if src is None:
                     continue
                 Mk = mat_mul(mat_mul(Mk, (1, 0, 0, 1, num(k.get('x')), num(k.get('y')))),
@@ -2367,7 +2376,7 @@ class Converter:
             kids = list(el)
             if tag == 'use':
                 href = el.get('{%s}href' % XLINK) or el.get('href') or ''
-                tgt = self.defs.get(href[1:]) if href.startswith('#') else None
+                tgt = self.defs.get(frag(href))
                 kids = [tgt] if tgt is not None else []
                 M = mat_mul(M, (1, 0, 0, 1, num(el.get('x')), num(el.get('y'))))
             boxes = []
@@ -2524,7 +2533,7 @@ class Converter:
 
     def emit_use(self, el, st, M, depth):
         href = el.get('{%s}href' % XLINK) or el.get('href') or ''
-        tgt = self.defs.get(href[1:]) if href.startswith('#') else None
+        tgt = self.defs.get(frag(href))
         if tgt is None:
             self.warn['use: unknown target'] += 1
             return []
