@@ -380,15 +380,28 @@ def parse_font(v):
 
 def url_id(v):
     m = re.match(r'\s*url\(\s*[\'"]?#([^)\'"]+)[\'"]?\s*\)', v or '')
-    return frag('#' + m.group(1)) if m else None
+    return m.group(1) if m else None
 
 
 def frag(href):
-    """The id that a local reference (#id) names, or None. A fragment is percent-encoded UTF-8 in a URL (Illustrator
-    writes non-ASCII layer names that way: #%E5%90%8D...), while the id attribute holds the text itself."""
-    if not href or not href.strip().startswith('#'):
+    """The fragment of a local reference (#id) as written, or None. Converter.defs resolves it: the exact id first,
+    then its percent-decoded form (Illustrator writes non-ASCII layer names as #%E5%90%8D... in references while the
+    id attribute holds the text itself)."""
+    if not href or not href.startswith('#'):
         return None
-    return unquote(href.strip()[1:], encoding='utf-8', errors='replace').strip() or None
+    return href[1:] or None
+
+
+class Ids(dict):
+    """Elements by id. get() tries the reference as written, then percent-decoded as UTF-8."""
+    def get(self, key, default=None):
+        if key is None:
+            return default
+        if key in self:
+            return self[key]
+        if '%' in key:
+            return dict.get(self, unquote(key, encoding='utf-8', errors='replace'), default)
+        return default
 
 
 # ---- font metrics (width only; the line pitch of PowerPoint does not depend on the font) -----------------------
@@ -1021,8 +1034,10 @@ def region_covers(reg, rings, rule, lines):
     tol, delta = ext * 1e-9, ext * 1e-7
 
     def has(p):
-        return any(region_has(reg, (p[0] + dx, p[1] + dy)) for dx, dy in ((0, 0), (delta, 0), (-delta, 0),
-                                                                            (0, delta), (0, -delta)))
+        # inside, or on the edge: a point exactly on the boundary may test either way, so its neighbours are tried,
+        # diagonals included (a corner shared with the region has only a diagonal neighbour inside)
+        return any(region_has(reg, (p[0] + dx * delta, p[1] + dy * delta)) for dx, dy in (
+            (0, 0), (1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)))
     sedges = _edges(rings) + [e for p in lines for e in zip(p, p[1:])]
     for a, b in sedges:
         if not (has(a) and has(((a[0] + b[0]) / 2, (a[1] + b[1]) / 2))):
@@ -1043,6 +1058,13 @@ def region_covers(reg, rings, rule, lines):
                     return False
     return True
 
+
+# The polygon boolean costs about n^1.5 in its points, more with many crossings: 20,000 points of overlapping
+# circles take 2.8 s on a 2025 laptop, the slowest object measured; a Bioicons worm of six clipped, stroked paths
+# (about 100,000 points in all) takes 4 s. An object over BOOL_OBJECT_POINTS, or one that would take a figure past
+# BOOL_FIGURE_POINTS, is not cut or rebuilt, and that is counted.
+BOOL_OBJECT_POINTS = 20000
+BOOL_FIGURE_POINTS = 100000
 
 # PowerPoint blends the colours between two gradient stops in linear light (scRGB); SVG blends in sRGB unless the
 # gradient says color-interpolation="linearRGB". Between two stops of different colours PowerPoint is therefore
@@ -1091,31 +1113,37 @@ def blend_error(c0, c1, n):
     return worst
 
 
+BLEND_VISIBLE = 8.0           # levels of 255: a residual above this after the stop budget is counted
+
+
 def srgb_stops(stops):
     """stops (pos, RRGGBB, alpha) with stops added between neighbours of different colours, so that PowerPoint's
-    linear-light blend follows SVG's sRGB one within BLEND_TOL. Alpha is blended linearly by both and needs nothing:
-    the added stops take the alpha SVG has there. Returns (stops, how many added, whether a cap stopped short)."""
-    need, short = [], False
-    for (p0, c0, _), (p1, c1, _) in zip(stops, stops[1:]):
-        n = 1
-        if p1 > p0 and c0 != c1:
-            while n < BLEND_PAIR_CAP and blend_error(c0, c1, n) > BLEND_TOL:
-                n += 1
-            short = short or blend_error(c0, c1, n) > BLEND_TOL
-        need.append(n)
-    extra = sum(n - 1 for n in need)
+    linear-light blend follows SVG's sRGB one within BLEND_TOL. The stop budget (BLEND_TOTAL_CAP stops, BLEND_PAIR_CAP
+    parts per pair) goes, one part at a time, to the pair whose blend is worst. Alpha is blended linearly by both and
+    needs nothing: the added stops take the alpha SVG has there. Returns (stops, how many added, the worst residual
+    in levels)."""
+    pairs = list(zip(stops, stops[1:]))
+    need = [1] * len(pairs)
+    err = [blend_error(a[1], b[1], 1) if b[0] > a[0] and a[1] != b[1] else 0.0 for a, b in pairs]
     budget = BLEND_TOTAL_CAP - len(stops)
-    if extra > budget:
-        short = True
-        scale = max(0, budget) / float(extra)
-        need = [1 + int((n - 1) * scale) for n in need]
+    while budget > 0:
+        i = max(range(len(pairs)), key=lambda j: err[j]) if pairs else None
+        if i is None or err[i] <= BLEND_TOL or need[i] >= BLEND_PAIR_CAP:
+            # the worst pair is good enough or cannot take more: give the others their turn
+            open_ = [j for j in range(len(pairs)) if err[j] > BLEND_TOL and need[j] < BLEND_PAIR_CAP]
+            if not open_:
+                break
+            i = max(open_, key=lambda j: err[j])
+        need[i] += 1
+        err[i] = blend_error(pairs[i][0][1], pairs[i][1][1], need[i])
+        budget -= 1
     out = [stops[0]] if stops else []
-    for ((p0, c0, a0), (p1, c1, a1)), n in zip(zip(stops, stops[1:]), need):
+    for ((p0, c0, a0), (p1, c1, a1)), n in zip(pairs, need):
         for k in range(1, n):
             f = k / float(n)
             out.append((p0 + (p1 - p0) * f, mix_rgb(c0, c1, f), a0 + (a1 - a0) * f))
         out.append((p1, c1, a1))
-    return out, len(out) - len(stops), short
+    return out, len(out) - len(stops), max(err or [0.0])
 
 
 def thin_stops(stops, tol=1.0 / 255):
@@ -1151,7 +1179,7 @@ def ring_area(r):
     return 0.5 * sum(r[i][0] * r[(i + 1) % len(r)][1] - r[(i + 1) % len(r)][0] * r[i][1] for i in range(len(r)))
 
 
-def rings_may_differ(rings, limit=40000):
+def rings_may_differ(rings, limit=BOOL_OBJECT_POINTS):
     """False when the nonzero and evenodd rules surely fill the same area: one ring that does not cross itself, or
     rings whose boxes do not overlap. None when the rings have more than limit points and are not examined."""
     if not rings:
@@ -1417,16 +1445,18 @@ class Converter:
         # that paint is written as the theme colour, so the shape follows the deck's theme.
         self.theme = theme_map(theme_colors)
         self.slide_part = slide_part
-        self.defs = {}
+        self.defs = Ids()
         for el in root.iter():
-            if isinstance(el.tag, str) and el.get('id') and el.get('id').strip():
-                self.defs.setdefault(el.get('id').strip(), el)
+            if isinstance(el.tag, str) and el.get('id'):
+                self.defs.setdefault(el.get('id'), el)
         self.next_id = 2
         self.stats = Counter()
         self.warn = Counter()
         self.approx = Counter()
         apply_css(root, self.warn)
         UNKNOWN_PAINT.clear()
+        self.bool_points = 0
+        self._shadow = None
         self.base_style = {'fill': '#000000', '_opacity': 1.0, 'font-family': 'Arial', 'font-size': '12'}
         self._in_marker = set()
         vb = [float(v) for v in _NUM.findall(root.get('viewBox') or '')]
@@ -1446,19 +1476,20 @@ class Converter:
         self.k = fw / vw
         self.m0 = (self.k, 0.0, 0.0, fh / vh, fx - vx * self.k, fy - vy * fh / vh)
         self.viewport = None
-        if (root.get('overflow') or style_prop(root, 'overflow') or 'hidden') not in ('visible', 'auto'):
-            # SVG cuts the drawing at the outermost viewport: the viewBox, or with an absolute width and height the
-            # area they show (larger than the viewBox with meet, smaller with slice)
-            ux0, uy0, ux1, uy1 = vx, vy, vx + vw, vy + vh
-            w, h = root.get('width'), root.get('height')
-            if len(vb) == 4 and w and h and not w.strip().endswith('%') and not h.strip().endswith('%'):
-                vm = viewbox_matrix(root.get('viewBox'), num(w), num(h), root.get('preserveAspectRatio'))
-                vi = mat_inv(vm) if vm else None
-                if vi and num(w) > 0 and num(h) > 0:
-                    (ax, ay), (bx, by) = mat_apply(vi, 0, 0), mat_apply(vi, num(w), num(h))
-                    ux0, uy0, ux1, uy1 = min(ax, bx), min(ay, by), max(ax, bx), max(ay, by)
-            (ex0, ey0), (ex1, ey1) = mat_apply(self.m0, ux0, uy0), mat_apply(self.m0, ux1, uy1)
-            self.viewport = (min(ex0, ex1), min(ey0, ey1), max(ex0, ex1), max(ey0, ey1))
+        # The drawing is cut at the outermost viewport: the viewBox, or with an absolute width and height the
+        # area they show (larger than the viewBox with meet, smaller with slice). overflow on the root is
+        # ignored: an SVG shown as an image (resvg, a browser's <img>, PowerPoint's own SVG picture, the picture
+        # path of this tool) is always cut at its viewport, so a figure is never drawn past its box.
+        ux0, uy0, ux1, uy1 = vx, vy, vx + vw, vy + vh
+        w, h = root.get('width'), root.get('height')
+        if len(vb) == 4 and w and h and not w.strip().endswith('%') and not h.strip().endswith('%'):
+            vm = viewbox_matrix(root.get('viewBox'), num(w), num(h), root.get('preserveAspectRatio'))
+            vi = mat_inv(vm) if vm else None
+            if vi and num(w) > 0 and num(h) > 0:
+                (ax, ay), (bx, by) = mat_apply(vi, 0, 0), mat_apply(vi, num(w), num(h))
+                ux0, uy0, ux1, uy1 = min(ax, bx), min(ay, by), max(ax, bx), max(ay, by)
+        (ex0, ey0), (ex1, ey1) = mat_apply(self.m0, ux0, uy0), mat_apply(self.m0, ux1, uy1)
+        self.viewport = (min(ex0, ex1), min(ey0, ey1), max(ex0, ex1), max(ey0, ey1))
 
     # -- ids and names
     def new_id(self):
@@ -1511,6 +1542,9 @@ class Converter:
                 st[k] = ctx[0 if st[k] == 'context-fill' else 1] if ctx else 'none'
         st['_opacity'] = parent.get('_opacity', 1.0) * num(el.get('opacity'), 1.0)
         st['_nss'] = el.get('vector-effect') == 'non-scaling-stroke'
+        vis = el.get('visibility')
+        if vis in ('visible', 'hidden', 'collapse'):
+            st['_visibility'] = vis      # inherited; a child may set visible again
         if el.get('mix-blend-mode') not in (None, 'normal'):
             self.warn['mix-blend-mode %s dropped' % el.get('mix-blend-mode')] += 1
         for a in ('filter', 'clip-path', 'mask'):
@@ -1638,11 +1672,11 @@ class Converter:
             self.approx['gradient with more than 100 stops: sampled at 100'] += 1
             out = [(k / 99.0,) + at(t0 + span * k / 99.0) for k in range(100)]
         if not linear:
-            out, added, short = srgb_stops(out)
+            out, added, residual = srgb_stops(out)
             if added:
                 self.stats['gradients given in-between stops for sRGB blending'] += 1
-            if short:
-                self.approx['gradient blend: stop limit reached, colours between stops off by more than 2 levels'] += 1
+            if residual > BLEND_VISIBLE:
+                self.approx['gradient blend: stop limit reached, colours between stops off by more than 8 levels'] += 1
         return ''.join('<a:gs pos="%d">%s</a:gs>' % (round(pos * 100000), self.solid_xml(c, a * alpha_mul))
                        for pos, c, a in out)
 
@@ -1673,10 +1707,9 @@ class Converter:
         if len(stops) == 1:
             return '<a:solidFill>%s</a:solidFill>' % self.solid_xml(stops[0][1], stops[0][2] * alpha_mul)
         units = self.grad_attr(g, 'gradientUnits') or 'objectBoundingBox'
-        # color-interpolation linearRGB is how PowerPoint blends: then no stop is added
-        ci = g.get('color-interpolation') or style_prop(g, 'color-interpolation') or self.grad_attr(
-            g, 'color-interpolation')
-        linear = ci == 'linearRGB'
+        # color-interpolation is not read: no mainstream renderer honours it on gradients (resvg, LibreOffice and the
+        # browsers draw sRGB, as does the SVG picture path and every preview), so every gradient is blended as sRGB
+        linear = False
         spread = self.grad_attr(g, 'spreadMethod') or 'pad'
         spread = spread if spread in ('reflect', 'repeat') else 'pad'
         gt = self.grad_attr(g, 'gradientTransform')
@@ -1833,6 +1866,7 @@ class Converter:
             col = parse_color(ds.get('flood-color', '#000000')) or ('000000', 1.0)
             op = num(ds.get('flood-opacity'), 1.0) * col[1] * st['_opacity']
             self.stats['drop shadows -> outer shadow'] += 1
+            self._shadow = (dx, dy, 2 * sd)
             rest = [k for k in kids if k != 'feDropShadow']
             if rest:
                 self.warn['filter primitive dropped (%s)' % '+'.join(rest)] += 1
@@ -1883,7 +1917,19 @@ class Converter:
                % (rot_attr, round(geo['x']), round(geo['y']), max(1, round(W)), max(1, round(H)), prst, av,
                   self.fill_xml(st, geo), self.line_xml(st, scale, geo), self.effect_xml(st, scale)))
         self.stats['shapes'] += 1
+        self.shadow_check(rot_bbox(geo['x'], geo['y'], W, H, rot))
         return xml, rot_bbox(geo['x'], geo['y'], W, H, rot)
+
+    def shadow_check(self, bbox):
+        """Count a shadow (just written by effect_xml) that reaches past the viewport, where SVG cuts it."""
+        sh, self._shadow = self._shadow, None
+        if not sh or not self.viewport or not bbox:
+            return
+        dx, dy, blur = sh
+        x0, y0, x1, y1 = self.viewport
+        if (bbox[0] + dx - blur < x0 or bbox[1] + dy - blur < y0 or bbox[2] + dx + blur > x1
+                or bbox[3] + dy + blur > y1):
+            self.approx['shadow reaching past the edge of the figure kept'] += 1
 
     def emit_line(self, el, st, M):
         x1, y1, x2, y2 = (num(el.get(a)) for a in ('x1', 'y1', 'x2', 'y2'))
@@ -1920,7 +1966,11 @@ class Converter:
                    % (flip, round(x0), round(y0), round(x1 - x0), round(y1 - y0),
                       self.line_xml(st, scale, geo), eff))
             self.stats['shapes'] += 1
+            self.shadow_check((x0, y0, x1, y1))
             return xml, (x0, y0, x1, y1)
+        if not any(s[0] in 'LC' for s in tsegs):
+            self._shadow = None
+            return None                 # only moves: nothing to draw (a path of moveTo alone is not written)
         W, H = max(1.0, x1 - x0), max(1.0, y1 - y0)
         parts = []
         closed_all = True
@@ -1943,6 +1993,7 @@ class Converter:
                % (round(x0), round(y0), round(W), round(H), round(W), round(H), ''.join(parts), fill,
                   self.line_xml(st, scale, geo), eff))
         self.stats['shapes'] += 1
+        self.shadow_check((x0, y0, x1, y1))
         return xml, (x0, y0, x1, y1)
 
     # -- markers. PowerPoint's own line ends (headEnd, tailEnd) come in a few fixed shapes, sized in steps of the line
@@ -2616,6 +2667,9 @@ class Converter:
             kt = local(k.tag)
             if k.get('display') == 'none' or style_prop(k, 'display') == 'none':
                 continue
+            if self.style_of(k, self.style_of(cp, dict(self.base_style))).get('_visibility') in ('hidden',
+                                                                                                'collapse'):
+                continue                    # an invisible child adds nothing to the clip
             Mk = mat_mul(Mcp, parse_transform(k.get('transform')))
             src = k
             if kt == 'use':
@@ -2709,6 +2763,7 @@ class Converter:
             kt = local(k.tag)
             if kt in ('title', 'desc', 'metadata') or k.get('display') == 'none':
                 continue
+            hidden = self.style_of(k, st).get('_visibility') in ('hidden', 'collapse')
             if k.get('clip-path') or k.get('mask') or k.get('filter'):
                 return None
             sk = self.style_of(k, st)
@@ -2728,6 +2783,8 @@ class Converter:
                     return None
                 reg = self.mask_paint(k, Mk, sk, alpha, reg, depth + 1)
             elif kt in ('rect', 'circle', 'ellipse', 'path', 'polygon'):
+                if hidden:
+                    continue                # an invisible shape paints nothing into the mask
                 if sk['_opacity'] < 0.999:
                     return None
                 if sk.get('stroke', 'none') != 'none' and num(sk.get('stroke-width'), 1.0) > 0:
@@ -2834,11 +2891,36 @@ class Converter:
         """The region that clips an element: the intersection of its own clip and its ancestors' clips."""
         return st['_clips'][0] if len(st['_clips']) == 1 else ('and', list(st['_clips']))
 
+    def afford(self, n, charge=True):
+        """True when the boolean may take n more points; charge takes them from the figure's budget. The cheap test
+        of whether an object lies inside its clip is not charged, only the boolean that cuts it."""
+        if n > BOOL_OBJECT_POINTS or (charge and self.bool_points + n > BOOL_FIGURE_POINTS):
+            return False
+        if charge:
+            self.bool_points += n
+        return True
+
+    def too_large(self, st):
+        """Count an object left uncut because cutting it would cost too much: a visible loss."""
+        if st.get('_viewport'):
+            self.warn['object too large to cut at the viewport, drawn whole'] += 1
+        else:
+            self.warn['clip-path dropped (object too large to cut)'] += 1
+
     def box_clip(self, st, corners):
         """How the clip of st meets the box corners (slide EMU): 'inside', 'outside' or the rings of the overlap."""
         reg = self.clip_of(st)
+        n = 4 + sum(len(r) for r in region_rings(reg))
+        if not self.afford(n, charge=False):
+            self.too_large(st)
+            return 'inside'
         if region_covers(reg, [corners], 'nonzero', []):
             self.clip_count(st, 'none')
+            return 'inside'
+        if _extent([corners]) > 1e6 * _extent(region_rings(reg)):
+            return None                 # the boolean's tolerance, relative to the extent, would swallow the clip
+        if not self.afford(n):
+            self.too_large(st)
             return 'inside'
         rings, ok = boolean_rings(('and', [ring_region([corners]), reg]))
         if not rings and ok:
@@ -2866,6 +2948,11 @@ class Converter:
         rule = st.get('fill-rule', 'nonzero')
         rings = [pts for pts, _ in subs if len(pts) >= 3] if has_fill and tag != 'line' else []
         lines = [pts + [pts[0]] if closed else pts for pts, closed in subs] if has_stroke else []
+        # a stroke's outline has about four points per point of its line, but they lie along it and cut cheaply
+        n = sum(len(p_) for p_, _ in subs) * (2 if has_stroke else 1) + sum(len(r) for r in region_rings(reg))
+        if not self.afford(n, charge=False):
+            self.too_large(st)
+            return False
         hw = sw * (self.k if st.get('_nss') else scale) / 2.0
         covers = region_covers(reg, rings, rule, lines)
         near = bool(lines) and lines_near(lines, reg, hw)
@@ -2876,6 +2963,9 @@ class Converter:
         dashed = bool(da) and da != 'none' and sum(float(v) for v in _NUM.findall(da)) > 0
         if covers and dashed:
             self.approx['clip: dashed stroke reaching past the clip edge kept'] += 1
+            return False
+        if not self.afford(n):
+            self.too_large(st)
             return False
         # the fill: unchanged (curves kept) when it lies inside the clip, else cut
         if covers:
@@ -2957,9 +3047,10 @@ class Converter:
             return self.emit_segments(el, st, M, segs)
         tsegs = [s if s[0] == 'Z' else (s[0],) + tuple(mat_apply(M, *p) for p in s[1:]) for s in segs]
         rings = [pts for pts, _ in flatten(tsegs) if len(pts) >= 3]
-        may = rings_may_differ(rings)
-        if may is None:
+        may = rings_may_differ(rings, limit=BOOL_OBJECT_POINTS)
+        if may is None or (may and not self.afford(sum(len(r) for r in rings))):
             self.approx['fill-rule nonzero: path too large to check, overlaps drawn even-odd'] += 1
+            may = False
         if not may:
             return self.emit_segments(el, st, M, segs)
         rule = 'nonzero'
