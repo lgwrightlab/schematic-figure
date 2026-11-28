@@ -1171,17 +1171,7 @@ class Converter:
         self.root = root
         # theme_colors maps a colour (any SVG colour, or currentColor) to a theme colour name (tx1, accent1, ...):
         # that paint is written as the theme colour, so the shape follows the deck's theme.
-        self.theme = {}
-        for k, v in (theme_colors or {}).items():
-            if v not in SCHEMES:
-                raise ValueError('unknown theme colour %r (one of %s)' % (v, ', '.join(SCHEMES)))
-            if k.strip().lower() == 'currentcolor':
-                self.theme['currentcolor'] = v
-            else:
-                c = parse_color(k)
-                if c is None:
-                    raise ValueError('not a colour: %r' % k)
-                self.theme[c[0]] = v
+        self.theme = theme_map(theme_colors)
         self.slide_part = slide_part
         self.defs = {}
         for el in root.iter():
@@ -1195,12 +1185,16 @@ class Converter:
         UNKNOWN_PAINT.clear()
         self.base_style = {'fill': '#000000', '_opacity': 1.0, 'font-family': 'Arial', 'font-size': '12'}
         self._in_marker = set()
-        vb = root.get('viewBox')
-        if vb:
-            vx, vy, vw, vh = [float(v) for v in re.split(r'[\s,]+', vb.strip())]
+        vb = [float(v) for v in _NUM.findall(root.get('viewBox') or '')]
+        if len(vb) == 4:
+            vx, vy, vw, vh = vb
         else:
             vx = vy = 0.0
             vw, vh = num(root.get('width'), 100.0), num(root.get('height'), 100.0)
+        # SVG draws nothing for a viewBox or a size with no area
+        self.empty = not (vw > 0 and vh > 0 and math.isfinite(vw) and math.isfinite(vh))
+        if self.empty:
+            vw = vh = 1.0
         self.vb = (vx, vy, vw, vh)
         # Fit the figure inside the slide, centred, never stretched. A 16:9 figure fills the slide.
         self.fit = fit_box(vw, vh, slide_w, slide_h)
@@ -1568,7 +1562,7 @@ class Converter:
             if rest:
                 self.warn['filter primitive dropped (%s)' % '+'.join(rest)] += 1
             return ('<a:effectLst><a:outerShdw blurRad="%d" dist="%d" dir="%d" algn="ctr" rotWithShape="0">%s</a:outerShdw></a:effectLst>'
-                    % (round(sd * 2), round(math.hypot(dx, dy)), round((math.degrees(math.atan2(dy, dx)) % 360) * 60000),
+                    % (round(sd * 2), round(math.hypot(dx, dy)), round((math.degrees(math.atan2(dy, dx)) % 360) * 60000) % 21600000,
                        self.solid_xml(col[0], op)))
         if kids == ['feGaussianBlur']:
             sd = num(flt[0].get('stdDeviation'), 1.0) * scale
@@ -2674,6 +2668,8 @@ class Converter:
         return None
 
     def convert(self):
+        if self.empty:
+            return []
         # The root <svg> carries presentation attributes too (icon sets put fill, stroke and their widths there)
         st = self.style_of(self.root, dict(self.base_style))
         st['_opacity'] = self.base_style['_opacity'] * num(self.root.get('opacity'), 1.0)
@@ -2729,24 +2725,117 @@ def fit_box(fig_w, fig_h, slide_w, slide_h):
     return ((slide_w - w) // 2, (slide_h - h) // 2, w, h)
 
 
+def theme_map(theme_colors):
+    """{RRGGBB or 'currentcolor': theme colour name} from the caller's {colour: name}. Raises ValueError."""
+    out = {}
+    for k, v in (theme_colors or {}).items():
+        if v not in SCHEMES:
+            raise ValueError('unknown theme colour %r (one of %s)' % (v, ', '.join(SCHEMES)))
+        if k.strip().lower() == 'currentcolor':
+            out['currentcolor'] = v
+        else:
+            c = parse_color(k)
+            if c is None:
+                raise ValueError('not a colour: %r' % k)
+            out[c[0]] = v
+    UNKNOWN_PAINT.clear()
+    return out
+
+
+# The ranges DrawingML allows (ECMA-376 simple types), kept within 32-bit integers, which is what PowerPoint reads.
+# (element, attribute): (lowest, highest). A value outside its range, or not an integer, makes PowerPoint refuse
+# or repair the file.
+I32 = 2147483647
+RANGES = {('off', 'x'): (-I32, I32), ('off', 'y'): (-I32, I32), ('chOff', 'x'): (-I32, I32),
+          ('chOff', 'y'): (-I32, I32), ('pt', 'x'): (-I32, I32), ('pt', 'y'): (-I32, I32),
+          ('ext', 'cx'): (0, I32), ('ext', 'cy'): (0, I32), ('chExt', 'cx'): (0, I32), ('chExt', 'cy'): (0, I32),
+          ('path', 'w'): (0, I32), ('path', 'h'): (0, I32), ('ln', 'w'): (0, 20116800), ('xfrm', 'rot'): (-I32, I32),
+          ('lin', 'ang'): (0, 21599999), ('outerShdw', 'dir'): (0, 21599999), ('outerShdw', 'blurRad'): (0, I32),
+          ('outerShdw', 'dist'): (0, I32), ('softEdge', 'rad'): (0, I32), ('gs', 'pos'): (0, 100000),
+          ('alpha', 'val'): (0, 100000), ('rPr', 'sz'): (100, 400000), ('endParaRPr', 'sz'): (100, 400000),
+          ('rPr', 'spc'): (-400000, 400000), ('rPr', 'baseline'): (-I32, I32), ('pPr', 'marL'): (0, 51206400),
+          ('pPr', 'marR'): (0, 51206400), ('spcPct', 'val'): (0, 13200000), ('miter', 'lim'): (0, I32),
+          ('ds', 'd'): (0, I32), ('ds', 'sp'): (0, I32),
+          ('fillToRect', 'l'): (-I32, I32), ('fillToRect', 't'): (-I32, I32), ('fillToRect', 'r'): (-I32, I32),
+          ('fillToRect', 'b'): (-I32, I32), ('srcRect', 'l'): (-I32, I32), ('srcRect', 't'): (-I32, I32),
+          ('srcRect', 'r'): (-I32, I32), ('srcRect', 'b'): (-I32, I32)}
+OBJECTS = ('sp', 'cxnSp', 'pic', 'grpSp')
+
+
+def drop_out_of_range(el):
+    """Remove from el every object (shape, connector, picture, group) that holds a number outside its DrawingML
+    range. Returns (el or None when el itself goes, how many objects went)."""
+    bad = []
+    for e in el.iter():
+        if not isinstance(e.tag, str):
+            continue
+        name = etree.QName(e).localname
+        for att, v in e.attrib.items():
+            lim = RANGES.get((name, att))
+            if lim is None:
+                continue
+            try:
+                n = int(v)
+            except ValueError:
+                n = None
+            if n is None or not lim[0] <= n <= lim[1]:
+                o = e
+                while o is not None and etree.QName(o).localname not in OBJECTS:
+                    o = o.getparent()
+                if o is not None and o not in bad:
+                    bad.append(o)
+                break
+    gone = 0
+    for o in bad:
+        if o is el:
+            return None, gone + 1
+        if any(a in bad for a in o.iterancestors()) or o.getparent() is None:
+            continue
+        o.getparent().remove(o)
+        gone += 1
+    return el, gone
+
+
 def build_slide(prs, svg_path, report=True, theme_colors=None):
     """Add one slide with the native objects of svg_path. Returns (stats, warnings, approximations).
     theme_colors: optional {colour or 'currentColor': theme colour name}, see Converter."""
     from pptx.oxml import parse_xml
-    root = etree.parse(str(svg_path)).getroot()
+    theme_map(theme_colors)             # a wrong theme name is the caller's error: raise it here, not below
     slide = prs.slides.add_slide(prs.slide_layouts[6])
-    conv = Converter(root, slide.part, prs.slide_width, prs.slide_height, theme_colors)
-    items = conv.convert()
+    stats, warn, approx = Counter(), Counter(), Counter()
+    items = []
+    # The conversion never fails: whatever goes wrong in one figure is counted and the slide keeps what was made.
+    # SVG2PPTX_DEBUG=1 raises instead, so tests see the error.
+    try:
+        root = etree.parse(str(svg_path)).getroot()
+        conv = Converter(root, slide.part, prs.slide_width, prs.slide_height, theme_colors)
+        stats, warn, approx = conv.stats, conv.warn, conv.approx
+        items = conv.convert()
+    except Exception as e:
+        if os.environ.get('SVG2PPTX_DEBUG'):
+            raise
+        warn['conversion failed (%s): figure not drawn' % type(e).__name__] += 1
     for v, n in UNKNOWN_PAINT.items():
-        conv.warn['paint: unknown colour %s' % v] += n
+        warn['paint: unknown colour %s' % v] += n
     tree = slide.shapes._spTree
     for xml, _ in items:
-        tree.append(parse_xml('<p:wrap %s>%s</p:wrap>' % (NS_DECL, xml))[0])
+        try:
+            el = parse_xml('<p:wrap %s>%s</p:wrap>' % (NS_DECL, xml))[0]
+        except Exception:
+            if os.environ.get('SVG2PPTX_DEBUG'):
+                raise
+            warn['object with unreadable XML dropped'] += 1
+            continue
+        el, gone = drop_out_of_range(el)
+        if gone:
+            warn['shape outside the drawable range dropped'] += gone
+        if el is not None:
+            tree.append(el)
     # white page background
     cSld = slide._element.find('{http://schemas.openxmlformats.org/presentationml/2006/main}cSld')
     bg = parse_xml('<p:bg %s><p:bgPr><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill><a:effectLst/></p:bgPr></p:bg>' % NS_DECL)
     cSld.insert(0, bg)
-    return conv.stats, conv.warn, conv.approx
+    return stats, warn, approx
 
 
 def convert(out, svgs, quiet=False, theme_colors=None):
