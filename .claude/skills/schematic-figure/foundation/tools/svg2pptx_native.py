@@ -51,7 +51,7 @@ SCRIPT_AUTO = 0.66          # PowerPoint draws a run with a baseline shift at th
 INHERITED = ('fill', 'fill-opacity', 'stroke', 'stroke-opacity', 'stroke-width', 'stroke-linecap', 'stroke-linejoin',
              'stroke-dasharray', 'stroke-miterlimit', 'fill-rule', 'font-family', 'font-size', 'font-weight',
              'font-style', 'text-anchor', 'paint-order', 'letter-spacing', 'marker-start', 'marker-mid', 'marker-end',
-             'text-decoration')
+             'text-decoration', 'dominant-baseline', 'font-variant')
 MARKED = ('path', 'line', 'polyline', 'polygon')     # the elements that draw markers (as browsers do)
 SKIP_TAGS = {'defs', 'clipPath', 'mask', 'marker', 'symbol', 'pattern', 'style', 'title', 'desc', 'metadata',
              'linearGradient', 'radialGradient', 'filter', 'script'}
@@ -226,6 +226,19 @@ def text_width(s, family, size, bold, italic):
             pass
     serif = family.lower() in ('cambria', 'times new roman', 'latin modern roman')
     return len(s) * size * (0.5 if serif else 0.55) * (1.05 if bold else 1.0)
+
+
+def font_metrics(name, bold, italic):
+    """(ascent, descent, x-height) of a font as fractions of its size; Arial's when the font file is missing."""
+    f = _load_font(name, bold, italic)
+    if f is not None:
+        try:
+            a, d = f.getmetrics()
+            top = f.getbbox('x')[1]
+            return a / 1000.0, d / 1000.0, (a - top) / 1000.0
+        except Exception:
+            pass
+    return 0.905, 0.212, 0.519
 
 
 def first_family(v):
@@ -1535,14 +1548,66 @@ class Converter:
         return xml, rot_bbox(cx_ - W / 2, cy_ - H / 2, W, H, rot)
 
     # -- text
+    def coord(self, node, name, default=None):
+        """The first value of a text position attribute (x, y, dx, dy may list one value per glyph)."""
+        v = node.get(name)
+        if v is None:
+            return default
+        vals = re.split(r'[\s,]+', v.strip())
+        if len(vals) > 1:
+            self.approx['text: per-glyph %s list, first value used' % name] += 1
+        return num(vals[0], default if default is not None else 0.0)
+
+    def run_style(self, node, rs):
+        """The run style rs changed by the attributes and style properties of a tspan (or of the text itself)."""
+        rs = dict(rs)
+        props = dict(node.attrib)
+        for part in (node.get('style') or '').split(';'):
+            if ':' in part:
+                k, v = part.split(':', 1)
+                props[k.strip()] = v.strip()
+        if props.get('font-size'):
+            rs['size'] = num(props['font-size'], rs['size'])
+        if props.get('font-weight'):
+            rs['bold'] = props['font-weight'] in ('bold', '700', '800', '900', 'bolder')
+        if props.get('font-style'):
+            rs['italic'] = props['font-style'] in ('italic', 'oblique')
+        if props.get('font-family'):
+            rs['family'] = first_family(props['font-family'])
+        if props.get('fill'):
+            rs['fill'] = props['fill']
+        if props.get('letter-spacing'):
+            rs['spc'] = num(props['letter-spacing'], 0.0)
+        if props.get('text-decoration'):
+            rs['underline'] = 'underline' in props['text-decoration']
+            rs['strike'] = 'line-through' in props['text-decoration']
+            if 'overline' in props['text-decoration']:
+                self.approx['text: overline dropped'] += 1
+        if props.get('font-variant'):
+            rs['caps'] = 'small-caps' in props['font-variant']
+        bs = props.get('baseline-shift')
+        if bs and bs != 'baseline' and node.tag != 'text' and local(node.tag) != 'text':
+            # raised by super, lowered by sub (fractions of the size, as browsers do), or by a length
+            rs['shift'] = rs.get('shift', 0.0) + {'super': -0.33 * rs['size'], 'sub': 0.2 * rs['size']}.get(
+                bs, -num(bs, 0.0) * (rs['size'] if bs.strip().endswith('%') else 1.0))
+        if props.get('rotate'):
+            self.warn['text: per-glyph rotate dropped'] += 1
+        if props.get('textLength'):
+            self.approx['text: textLength ignored (natural width used)'] += 1
+        return rs
+
     def collect_lines(self, el, st):
-        """Split a <text> into lines of runs. Each run keeps its own size, weight, style, colour and baseline offset."""
+        """Split a <text> into lines of runs. Each run keeps its own size, weight, style, family, colour and baseline
+        offset. A dx at the start of a line moves the line; a dx inside a line becomes extra spacing after the
+        character before it (PowerPoint adds spc after every character of a run), so the next run starts where SVG
+        puts it. Returns (lines, size, y of the text element)."""
         size0 = num(st.get('font-size'), 12.0)
         preserve = (el.get('{http://www.w3.org/XML/1998/namespace}space') == 'preserve'
                     or 'white-space: pre' in (el.get('style') or ''))
-        x0, y0 = num(el.get('x')), num(el.get('y'))
+        x0, y0 = self.coord(el, 'x', 0.0), self.coord(el, 'y', 0.0)
+        x0 += self.coord(el, 'dx', 0.0)
         lines = []
-        state = {'y': 0.0, 'line': None, 'x': x0}
+        state = {'y': self.coord(el, 'dy', 0.0), 'line': None, 'x': x0, 'dx': 0.0}
 
         def newline(x):
             ln = {'x': x, 'runs': [], 'base': None}
@@ -1551,71 +1616,105 @@ class Converter:
             return ln
 
         base_rs = {'size': size0, 'bold': st.get('font-weight', 'normal') in ('bold', '700', '800', '900', 'bolder'),
-                   'italic': st.get('font-style') == 'italic', 'fill': st.get('fill', '#000000'),
-                   'underline': 'underline' in st.get('text-decoration', ''), 'spc': num(st.get('letter-spacing'), 0.0)}
+                   'italic': st.get('font-style') in ('italic', 'oblique'), 'fill': st.get('fill', '#000000'),
+                   'underline': 'underline' in st.get('text-decoration', ''),
+                   'strike': 'line-through' in st.get('text-decoration', ''),
+                   'spc': num(st.get('letter-spacing'), 0.0), 'family': first_family(st.get('font-family')),
+                   'shift': 0.0, 'caps': False}
 
         def add(s, rs):
             ln = state['line'] or newline(state['x'])
-            s = s.replace('\u200b', '')
+            s = s.replace('​', '')
             if not preserve:
-                s = re.sub(r'\s+', ' ', s)
+                s = re.sub(r'[ \t\r\n]+', ' ', s)       # XML white space only: a no-break space is a glyph
                 if not ln['runs'] or all(r['text'] == '' for r in ln['runs']):
-                    s = s.lstrip()
-            small = rs['size'] < size0 * 0.95
-            if ln['base'] is None and not small:
-                ln['base'] = state['y']
-            ln['runs'].append(dict(rs, text=s, y=state['y']))
+                    s = s.lstrip(' ')
+            if state['dx'] and s:
+                prev = [r for r in ln['runs'] if r['text']]
+                if not prev:
+                    ln['x'] += state['dx']
+                else:
+                    r = prev[-1]
+                    last = dict(r, text=r['text'][-1], extra=r.get('extra', 0.0) + state['dx'])
+                    r['text'] = r['text'][:-1]
+                    at = next(i for i, q in enumerate(ln['runs']) if q is r)
+                    ln['runs'].insert(at + 1, last)
+                state['dx'] = 0.0
+            ln['runs'].append(dict(rs, text=s, y=state['y'] + rs.get('shift', 0.0)))
 
-        def walk(node, rs, first):
-            for att in ('x', 'y'):
-                pass
+        def same_line(node, cur):
+            # A tspan placed by x (and y) that continues the line: on its baseline or a script shift from it, and
+            # not before its end. matplotlib writes mathtext this way, one tspan per glyph.
+            if node.get('x') is None:
+                return False
+            big = max([r['size'] for r in cur['runs'] if r['text'].strip()] or [size0])
+            y = self.coord(node, 'y') - y0 if node.get('y') is not None else state['y']
+            if abs(y - state['y']) > 0.7 * big:
+                return False
+            if not preserve:
+                # white space before a glyph placed by x is not seen: the next glyph's x overrides its advance
+                for r in reversed(cur['runs']):
+                    r['text'] = r['text'].rstrip(' ')
+                    if r['text']:
+                        break
+            end = cur['x'] + sum(text_width(r['text'], r['family'], r['size'], r['bold'], r['italic'])
+                                 + r['spc'] * len(r['text']) + r.get('extra', 0.0) for r in cur['runs'] if r['text'])
+            gap = self.coord(node, 'x') - end + state['dx']
+            if gap < -0.3 * big or gap > 2.0 * big:
+                return False
+            state['dx'], state['y'] = gap, y
+            self.stats['text runs joined on one line'] += 1
+            return True
+
+        def walk(node, rs):
             if node is not el:
-                if node.get('x') is not None or (node.get('y') is not None):
-                    cur = state['line']
+                cur = state['line']
+                joined = cur is not None and any(r['text'] for r in cur['runs']) and same_line(node, cur)
+                if not joined and (node.get('x') is not None or node.get('y') is not None):
                     if cur is not None and any(r['text'] for r in cur['runs']):
-                        newline(num(node.get('x'), state['x']))
+                        newline(self.coord(node, 'x', state['x']))
                     elif cur is None:
-                        newline(num(node.get('x'), state['x']))
+                        newline(self.coord(node, 'x', state['x']))
                     else:
-                        cur['x'] = num(node.get('x'), cur['x'])
+                        cur['x'] = self.coord(node, 'x', cur['x'])
                     if node.get('y') is not None:
-                        state['y'] = num(node.get('y')) - y0
+                        state['y'] = self.coord(node, 'y') - y0
+                    state['dx'] = 0.0
                 if node.get('dy') is not None:
-                    state['y'] += num(node.get('dy'))
-                if node.get('dx') is not None and abs(num(node.get('dx'))) > 1e-9:
-                    self.approx['tspan dx ignored'] += 1
-                rs = dict(rs)
-                if node.get('font-size'):
-                    rs['size'] = num(node.get('font-size'), rs['size'])
-                if node.get('font-weight'):
-                    rs['bold'] = node.get('font-weight') in ('bold', '700', '800', '900', 'bolder')
-                if node.get('font-style'):
-                    rs['italic'] = node.get('font-style') == 'italic'
-                if node.get('fill'):
-                    rs['fill'] = node.get('fill')
+                    state['y'] += self.coord(node, 'dy')
+                if node.get('dx') is not None:
+                    state['dx'] += self.coord(node, 'dx')
+                rs = self.run_style(node, rs)
             if node.text:
                 add(node.text, rs)
-            for ch in node:
-                if local(ch.tag) == 'tspan':
-                    walk(ch, rs, False)
-                elif local(ch.tag) == 'textPath':
-                    walk(ch, rs, False)
+            kids = list(node)
+            if node is el and kids and not (el.text or '').strip() and all(
+                    local(k.tag) == 'tspan' and k.get('x') is not None and k.get('y') is not None and not len(k)
+                    and not (k.tail or '').strip() and len(re.split(r'[\s,]+', k.get('x').strip())) == 1
+                    for k in kids):
+                # glyphs placed one by one (matplotlib's mathtext writes them grouped by font, not in reading
+                # order): read them left to right, so that a line holds them in order
+                kids.sort(key=lambda k: (round(self.coord(k, 'y') / max(1e-9, 0.7 * size0)), self.coord(k, 'x')))
+            for ch in kids:
+                if local(ch.tag) in ('tspan', 'textPath'):
+                    walk(ch, rs)
                 if ch.tail:
                     add(ch.tail, rs)
             if node is not el and not (node.text or len(node)):
                 add('', rs)
 
         newline(x0)
-        walk(el, base_rs, True)
+        walk(el, self.run_style(el, base_rs))
         # drop an empty first line and lines with no content at all
         lines = [ln for ln in lines if any(r['text'] for r in ln['runs'])]
         for ln in lines:
-            if ln['base'] is None:
-                ln['base'] = ln['runs'][0]['y']
+            # the baseline of a line is that of its first run in the line's largest size (not a script)
+            big = max(r['size'] for r in ln['runs'] if r['text'].strip() or r['text'])
+            ln['base'] = next(r['y'] for r in ln['runs'] if r['text'] and r['size'] >= 0.95 * big)
             # strip trailing space of the line
             if not preserve and ln['runs']:
-                ln['runs'][-1]['text'] = ln['runs'][-1]['text'].rstrip()
-        return lines, size0
+                ln['runs'][-1]['text'] = ln['runs'][-1]['text'].rstrip(' ')
+        return lines, size0, y0
 
     def emit_text(self, el, st, M):
         tp = None
@@ -1624,24 +1723,25 @@ class Converter:
                 tp = ch
         if tp is not None:
             M, st = self.textpath_frame(el, tp, st, M)
-        lines, size0 = self.collect_lines(el, st)
+        lines, size0, y_text = self.collect_lines(el, st)
         if not lines:
             return None
-        if st.get('paint-order', '').startswith('stroke') and st.get('stroke', 'none') != 'none':
-            self.approx['text halo (paint-order stroke) dropped'] += 1
+        if st.get('_filter'):
+            self.warn['filter on text dropped'] += 1
         sx, sy, rot, shear_ok, flip = decompose(M)
         if not shear_ok or flip:
             self.approx['sheared or mirrored text drawn unsheared'] += 1
         s = math.sqrt(abs(M[0] * M[3] - M[1] * M[2]))        # EMU per user unit
         family = first_family(st.get('font-family'))
         anchor = st.get('text-anchor', 'start')
-        x0, y0 = num(el.get('x')), num(el.get('y'))
+        y0 = y_text if tp is None else 0.0
         if tp is not None:
-            x0, y0 = 0.0, 0.0
-        ax = lines[0]['x'] if tp is None else 0.0
-        if any(abs(ln['x'] - ax) > 1e-6 for ln in lines):
-            self.approx['multi-line text with different x: first x used'] += 1
-        base0 = y0 + lines[0]['base']
+            for ln in lines:
+                ln['x'] = 0.0
+        ax = lines[0]['x']
+        base0 = y0 + lines[0]['base'] + self.baseline_offset(st, family, lines[0]['runs'][0])
+        if len(lines) > 1 and abs(lines[-1]['base'] - lines[0]['base']) < 1e-6:
+            self.approx['text: chunks on one baseline at different x drawn as lines'] += 1
         # line pitch from the baselines of the lines
         if len(lines) > 1:
             pitch = (lines[-1]['base'] - lines[0]['base']) / (len(lines) - 1)
@@ -1653,9 +1753,21 @@ class Converter:
         top = base0 - asc + TEXT_NUDGE_EMU / s
         widths = []
         for ln in lines:
-            w = sum(text_width(r['text'], family, r['size'], r['bold'], r['italic']) for r in ln['runs'])
+            w = sum(text_width(r['text'], r['family'], r['size'], r['bold'], r['italic'])
+                    + (r['spc'] * len(r['text']) + r.get('extra', 0.0) if r['text'] else 0.0) for r in ln['runs'])
             widths.append(w)
-        Wb = max(widths) + 0.4 * size0
+        # A line whose x differs from the first line's is moved by a paragraph margin: PowerPoint keeps the margin
+        # when the text is edited, and the box keeps its anchor point.
+        xs = [ln['x'] for ln in lines]
+        if anchor == 'middle':
+            marg = [(2 * (x - ax), 0.0) if x >= ax else (0.0, 2 * (ax - x)) for x in xs]
+        elif anchor == 'end':
+            ax = max(xs)
+            marg = [(0.0, ax - x) for x in xs]
+        else:
+            ax = min(xs)
+            marg = [(x - ax, 0.0) for x in xs]
+        Wb = max(w + l_ + r_ for w, (l_, r_) in zip(widths, marg)) + 0.4 * size0
         Hb = pitch * (len(lines) - 1) + SINGLE_LINE * lsize[-1] if len(lines) > 1 else SINGLE_LINE * lsize[0]
         if anchor == 'middle':
             cxl = ax
@@ -1667,6 +1779,71 @@ class Converter:
         csx, csy = mat_apply(M, cxl, cyl)
         W, H = Wb * s, Hb * s
         algn = {'middle': 'ctr', 'end': 'r'}.get(anchor, 'l')
+        halo = st.get('paint-order', '').startswith('stroke')
+        outline = self.text_outline(st, s)
+        if halo and outline:
+            # SVG paints the stroke first and the fill over it. PowerPoint draws a text outline over the fill, so
+            # the halo is a copy of the text with the outline only, behind the text with the fill only.
+            self.stats['text halos (outline copy behind)'] += 1
+            back = self.text_paras(lines, st, s, algn, marg, lsize, p, outline, False)
+            front = self.text_paras(lines, st, s, algn, marg, lsize, p, '', True)
+        else:
+            back, front = None, self.text_paras(lines, st, s, algn, marg, lsize, p, outline, True)
+        if st.get('_clips'):
+            how = self.box_clip(st, rot_corners(csx - W / 2, csy - H / 2, W, H, rot))
+            if how == 'outside':
+                return None
+            if how != 'inside':
+                self.warn['clip-path dropped (text partly clipped, drawn whole)'] += 1
+        content = ' / '.join(''.join(r['text'] for r in ln['runs']) for ln in lines)
+        name = self.name_of(el, 'Text') if (el.get('data-name') or el.get('id')) else 'Text: ' + content[:40]
+        boxes = [self.text_box(name + ' (halo)' if back else name, back, csx, csy, W, H, rot)] if back else []
+        boxes.append(self.text_box(name, front, csx, csy, W, H, rot))
+        self.stats['text boxes'] += 1
+        if len(boxes) == 1:
+            return boxes[0]
+        return self.wrap_group(boxes, name)
+
+    def baseline_offset(self, st, family, run):
+        """How far below y the alphabetic baseline lies for the text's dominant-baseline (user units), from the
+        font's ascent, descent and x-height as browsers use them."""
+        db = st.get('dominant-baseline', 'auto')
+        if db in ('auto', 'alphabetic', 'use-script', 'no-change', 'reset-size', ''):
+            return 0.0
+        asc, desc, xh = font_metrics(family, run['bold'], run['italic'])
+        size = run['size']
+        k = {'middle': xh / 2, 'central': (asc - desc) / 2, 'hanging': 0.8 * asc, 'mathematical': asc / 2,
+             'text-before-edge': asc, 'text-top': asc, 'text-after-edge': -desc, 'text-bottom': -desc,
+             'ideographic': -desc}.get(db)
+        if k is None:
+            self.approx['text: dominant-baseline %s ignored' % db] += 1
+            return 0.0
+        self.stats['texts placed by dominant-baseline'] += 1
+        return k * size
+
+    def text_outline(self, st, s):
+        """The <a:ln> of the text's stroke (an outline drawn over the glyphs), or ''."""
+        v = st.get('stroke', 'none')
+        c = parse_color(v)
+        sw = num(st.get('stroke-width'), 1.0)
+        if url_id(v):
+            self.approx['text: gradient stroke drawn in solid colour'] += 1
+            c = self.grad_mid(url_id(v))
+        if c is None or sw <= 0:
+            return ''
+        a = c[1] * st['_opacity'] * num(st.get('stroke-opacity'), 1.0)
+        join = {'round': '<a:round/>', 'bevel': '<a:bevel/>'}.get(st.get('stroke-linejoin'), '<a:miter lim="400000"/>')
+        return '<a:ln w="%d"><a:solidFill>%s</a:solidFill>%s</a:ln>' % (max(1, round(sw * s)), self.solid_xml(c[0], a),
+                                                                           join)
+
+    def grad_mid(self, gid):
+        """The colour half way along a gradient, for paint that PowerPoint text cannot take as a gradient."""
+        g = self.defs.get(gid)
+        stops = self.stops_of(g) if g is not None else []
+        return self.color_at(stops, 0.5) if stops else None
+
+    def text_paras(self, lines, st, s, algn, marg, lsize, p, outline, with_fill):
+        """The <a:p> elements of a text box."""
         paras = []
         for li, ln in enumerate(lines):
             runs = []
@@ -1685,35 +1862,45 @@ class Converter:
                     attrs += ' i="1"'
                 if r['underline']:
                     attrs += ' u="sng"'
+                if r.get('strike'):
+                    attrs += ' strike="sngStrike"'
+                if r.get('caps'):
+                    attrs += ' cap="small"'
                 if abs(shift) > 1e-6:
                     attrs += ' baseline="%d"' % round(-shift / ln_size(ln, r) * 100000)
                     self.stats['sub/superscript runs'] += 1
-                if r['spc']:
-                    attrs += ' spc="%d"' % round(r['spc'] * s / EMU_PT * 100)
-                c = parse_color(r['fill']) or ('000000', 1.0)
-                fill = '<a:solidFill>%s</a:solidFill>' % self.solid_xml(c[0], c[1] * st['_opacity'] * num(st.get('fill-opacity'), 1.0))
-                tf = '<a:latin typeface=%s/><a:cs typeface=%s/>' % (quoteattr(family), quoteattr(family))
-                runs.append('<a:r><a:rPr%s dirty="0">%s%s</a:rPr><a:t>%s</a:t></a:r>' % (attrs, fill, tf, escape(r['text'])))
-            if li == 0:
-                pct = round(p * 100000) if len(lines) > 1 else 100000
+                spc = r['spc'] + r.get('extra', 0.0)
+                if spc:
+                    attrs += ' spc="%d"' % round(spc * s / EMU_PT * 100)
+                fv = r['fill']
+                c = parse_color(fv)
+                if url_id(fv):
+                    self.approx['text: gradient fill drawn in its middle colour'] += 1
+                    c = self.grad_mid(url_id(fv))
+                if c is None or not with_fill:
+                    fill = '<a:noFill/>'
+                else:
+                    fill = '<a:solidFill>%s</a:solidFill>' % self.solid_xml(
+                        c[0], c[1] * st['_opacity'] * num(st.get('fill-opacity'), 1.0))
+                tf = '<a:latin typeface=%s/><a:cs typeface=%s/>' % (quoteattr(r['family']), quoteattr(r['family']))
+                runs.append('<a:r><a:rPr%s dirty="0">%s%s%s</a:rPr><a:t>%s</a:t></a:r>'
+                            % (attrs, outline, fill, tf, escape(r['text'])))
             lnspc = '<a:lnSpc><a:spcPct val="%d"/></a:lnSpc><a:spcBef><a:spcPts val="0"/></a:spcBef>' % (round(p * 100000) if len(lines) > 1 else 100000)
             end_sz = max(100, round(lsize[li] * s / EMU_PT * 100))
-            paras.append('<a:p><a:pPr algn="%s">%s</a:pPr>%s<a:endParaRPr lang="en-US" sz="%d" dirty="0"/></a:p>' % (algn, lnspc, ''.join(runs), end_sz))
-        if st.get('_clips'):
-            how = self.box_clip(st, rot_corners(csx - W / 2, csy - H / 2, W, H, rot))
-            if how == 'outside':
-                return None
-            if how != 'inside':
-                self.warn['clip-path dropped (text partly clipped, drawn whole)'] += 1
-        content = ' / '.join(''.join(r['text'] for r in ln['runs']) for ln in lines)
+            ml, mr = marg[li]
+            mar = (' marL="%d"' % round(ml * s) if ml > 1e-6 else '') + (' marR="%d"' % round(mr * s) if mr > 1e-6 else '')
+            paras.append('<a:p><a:pPr%s algn="%s">%s</a:pPr>%s<a:endParaRPr lang="en-US" sz="%d" dirty="0"/></a:p>'
+                         % (mar, algn, lnspc, ''.join(runs), end_sz))
+        return ''.join(paras)
+
+    def text_box(self, name, paras, csx, csy, W, H, rot):
+        """A text box centred at (csx, csy): no wrap, no autofit, no insets, so it never reflows or shrinks."""
         sid = self.new_id()
-        name = self.name_of(el, 'Text') if (el.get('data-name') or el.get('id')) else 'Text: ' + content[:40]
         rot_attr = ' rot="%d"' % round((math.degrees(rot) % 360) * 60000) if abs(rot) > 1e-9 else ''
         xml = ('<p:sp><p:nvSpPr><p:cNvPr id="%d" name=%s/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>'
                '<p:spPr><a:xfrm%s><a:off x="%d" y="%d"/><a:ext cx="%d" cy="%d"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/></p:spPr>'
                '<p:txBody><a:bodyPr wrap="none" lIns="0" tIns="0" rIns="0" bIns="0" rtlCol="0" anchor="t"><a:noAutofit/></a:bodyPr><a:lstStyle/>%s</p:txBody></p:sp>'
-               % (sid, quoteattr(name), rot_attr, round(csx - W / 2), round(csy - H / 2), max(1, round(W)), max(1, round(H)), ''.join(paras)))
-        self.stats['text boxes'] += 1
+               % (sid, quoteattr(name), rot_attr, round(csx - W / 2), round(csy - H / 2), max(1, round(W)), max(1, round(H)), paras))
         return xml, rot_bbox(csx - W / 2, csy - H / 2, W, H, rot)
 
     def textpath_frame(self, el, tp, st, M):
