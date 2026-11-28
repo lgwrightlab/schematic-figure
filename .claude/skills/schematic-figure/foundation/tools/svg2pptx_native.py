@@ -777,6 +777,33 @@ def region_covers(reg, rings, rule, lines):
     return True
 
 
+def ring_area(r):
+    return 0.5 * sum(r[i][0] * r[(i + 1) % len(r)][1] - r[(i + 1) % len(r)][0] * r[i][1] for i in range(len(r)))
+
+
+def rings_may_differ(rings, limit=4000):
+    """False when the nonzero and evenodd rules surely fill the same area: one ring that does not cross itself, or
+    rings whose boxes do not overlap. Rings with more than limit points are not examined (also False)."""
+    if sum(len(r) for r in rings) > limit or not rings:
+        return False
+    boxes = [(min(p[0] for p in r), min(p[1] for p in r), max(p[0] for p in r), max(p[1] for p in r)) for r in rings]
+    for i in range(len(boxes)):
+        for j in range(i):
+            a, b = boxes[i], boxes[j]
+            if a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]:
+                return True
+    for r in rings:
+        edges = _edges(r and [r])
+        n = len(edges)
+        for i, j in _sweep_pairs(edges):
+            if abs(i - j) in (0, 1, n - 1):
+                continue
+            for t, u, _ in _cross_points(edges[i], edges[j], 0.0):
+                if t is not None and u is not None:
+                    return True
+    return False
+
+
 def lines_near(lines, reg, dist):
     """True when a polyline comes closer than dist to an edge of the region (its stroke then reaches past the edge)."""
     def seg_dist(p, a, b):
@@ -1288,7 +1315,7 @@ class Converter:
                '<a:pathLst><a:path w="%d" h="%d">%s</a:path></a:pathLst></a:custGeom>%s%s%s</p:spPr></p:sp>'
                % (round(x0), round(y0), round(W), round(H), round(W), round(H), ''.join(parts), fill,
                   self.line_xml(st, scale, geo), eff))
-        if st.get('fill-rule') == 'evenodd':
+        if st.get('fill-rule') == 'evenodd' and not st.get('_rule_checked'):
             self.approx['fill-rule evenodd: PowerPoint decides holes'] += 1
         self.stats['shapes'] += 1
         return xml, (x0, y0, x1, y1)
@@ -1847,7 +1874,7 @@ class Converter:
             for r in fill_rings:
                 r = [mat_apply(inv, x, y) for x, y in r]
                 fsegs += [('M', r[0])] + [('L', q) for q in r[1:]] + [('Z',)]
-            s2 = dict(st)
+            s2 = dict(st, _rule_checked=True)
             s2['stroke'] = 'none'
             r = self.emit_segments(el, s2, M, fsegs, ubox_ref=ubox)
             if r:
@@ -1868,6 +1895,47 @@ class Converter:
         if len(items) == 1:
             return items[0]
         return self.wrap_group(items, self.name_of(el, tag) + ' (clipped)')
+
+    def emit_filled(self, el, st, M, segs):
+        """A path, polygon or polyline. When its subpaths overlap or it crosses itself, the nonzero and evenodd rules
+        can fill different areas, and PowerPoint has no fill-rule. Then the fill is rebuilt as rings that give the
+        SVG area under any rule (a freeform with no stroke), and the stroke is drawn from the original path above."""
+        has_fill = parse_color(st.get('fill', '#000000')) is not None or url_id(st.get('fill', ''))
+        if not has_fill:
+            return self.emit_segments(el, st, M, segs)
+        tsegs = [s if s[0] == 'Z' else (s[0],) + tuple(mat_apply(M, *p) for p in s[1:]) for s in segs]
+        rings = [pts for pts, _ in flatten(tsegs) if len(pts) >= 3]
+        if not rings_may_differ(rings):
+            st = dict(st, _rule_checked=True)
+            return self.emit_segments(el, st, M, segs)
+        rule = st.get('fill-rule', 'nonzero')
+        res = {}
+        for r in ('nonzero', 'evenodd'):
+            res[r] = boolean_rings(ring_region(rings, r))
+        if not (res['nonzero'][1] and res['evenodd'][1]):
+            return self.emit_segments(el, st, M, segs)
+        a_nz, a_eo = (sum(abs(ring_area(q)) for q in res[r][0]) for r in ('nonzero', 'evenodd'))
+        st = dict(st, _rule_checked=True)
+        if abs(a_nz - a_eo) <= 1e-6 * max(a_nz, 1.0):
+            return self.emit_segments(el, st, M, segs)
+        inv = mat_inv(M)
+        if inv is None:
+            return self.emit_segments(el, st, M, segs)
+        fsegs = []
+        for q in res[rule][0]:
+            q = [mat_apply(inv, x, y) for x, y in q]
+            fsegs += [('M', q[0])] + [('L', p) for p in q[1:]] + [('Z',)]
+        ub = segs_bbox(segs)
+        ubox = (ub[0], ub[1], ub[2] - ub[0], ub[3] - ub[1])
+        self.stats['fills rebuilt for their fill-rule'] += 1
+        items = [self.emit_segments(el, dict(st, stroke='none'), M, fsegs, ubox_ref=ubox)] if fsegs else []
+        sw = num(st.get('stroke-width'), 1.0)
+        if (parse_color(st.get('stroke', 'none')) is not None or url_id(st.get('stroke', ''))) and sw > 0:
+            items.append(self.emit_segments(el, dict(st, fill='none'), M, segs))
+        items = [i for i in items if i]
+        if len(items) <= 1:
+            return items[0] if items else None
+        return self.wrap_group(items, self.name_of(el, local(el.tag)))
 
     def wrap_group(self, kids, name):
         x0 = min(k[1][0] for k in kids)
@@ -1968,7 +2036,7 @@ class Converter:
             segs = points_to_segs(el.get('points'), tag == 'polygon')
             if len(segs) < 2:
                 return None
-            return self.emit_segments(el, st, M, segs)
+            return self.emit_filled(el, st, M, segs)
         if tag == 'path':
             try:
                 segs = parse_path(el.get('d', ''))
@@ -1977,7 +2045,7 @@ class Converter:
                 return None
             if not segs:
                 return None
-            return self.emit_segments(el, st, M, segs)
+            return self.emit_filled(el, st, M, segs)
         if tag == 'text':
             return self.emit_text(el, st, M)
         if tag == 'image':
