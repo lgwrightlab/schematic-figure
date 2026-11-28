@@ -1044,6 +1044,35 @@ def region_covers(reg, rings, rule, lines):
     return True
 
 
+def thin_stops(stops, tol=1.0 / 255):
+    """Drop the stops (pos, RRGGBB, alpha) whose colour lies on the straight line between the stops kept on either
+    side, within tol per channel: a sampled gradient (one stop per few per cent) needs few of them."""
+    def chans(st):
+        return [int(st[1][i:i + 2], 16) / 255.0 for i in (0, 2, 4)] + [st[2]]
+    out = [stops[0]]
+    i = 1
+    while i < len(stops) - 1:
+        j = i + 1
+        # extend the run from the last kept stop as long as every stop inside stays on the line to stops[j]
+        while j < len(stops):
+            a, b = out[-1], stops[j]
+            ok = b[0] > a[0]
+            ca, cb = chans(a), chans(b)
+            for m in stops[i:j]:
+                f = (m[0] - a[0]) / (b[0] - a[0]) if b[0] > a[0] else 0.0
+                if any(abs(x + (y - x) * f - z) > tol for x, y, z in zip(ca, cb, chans(m))):
+                    ok = False
+                    break
+            if not ok:
+                break
+            j += 1
+        out.append(stops[j - 1])
+        i = j
+    if out[-1] is not stops[-1]:
+        out.append(stops[-1])
+    return out
+
+
 def ring_area(r):
     return 0.5 * sum(r[i][0] * r[(i + 1) % len(r)][1] - r[(i + 1) % len(r)][0] * r[i][1] for i in range(len(r)))
 
@@ -1526,7 +1555,13 @@ class Converter:
                 if not out or out[-1] != item:
                     out.append(item)
         if len(out) > 100:
-            return None
+            out = thin_stops(out)
+        if len(out) > 100:
+            if spread != 'pad':
+                return None
+            # more colour changes than PowerPoint is given: sample the gradient at 100 even positions
+            self.approx['gradient with more than 100 stops: sampled at 100'] += 1
+            out = [(k / 99.0,) + at(t0 + span * k / 99.0) for k in range(100)]
         return ''.join('<a:gs pos="%d">%s</a:gs>' % (round(pos * 100000), self.solid_xml(c, a * alpha_mul))
                        for pos, c, a in out)
 
