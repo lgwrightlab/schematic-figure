@@ -472,9 +472,18 @@ def segs_bbox(segs):
     return min(xs), min(ys), max(xs), max(ys)
 
 
-# ---- clipping against a convex polygon (PowerPoint has no clip path, so the geometry itself is cut) -------------
-def flatten(segs, steps=12):
-    """Subpaths of a segment list as (points, closed) with curves cut into short lines."""
+# ---- regions and polygon booleans (PowerPoint has no clip path, so the geometry itself is cut) -------------------
+# A region is ('rings', rings, rule): closed polygons (lists of points) filled with the fill rule 'nonzero' or
+# 'evenodd'; or ('and', [regions]) or ('or', [regions]). The boolean below works for any such expression: it splits
+# every edge where it meets another, keeps the pieces that have the region on one side only, and links them into
+# rings. Its rings never cross and are oriented with the region on their left, so they fill the region exactly under
+# either fill rule, holes and touching pieces included. Plain Python, floats, tolerances relative to the extent.
+FLAT_TOL = 200               # EMU (0.016 pt): the largest gap between a curve and the lines that replace it
+
+
+def flatten(segs, tol=FLAT_TOL):
+    """Subpaths of a segment list as (points, closed). A cubic is cut into enough lines that none is more than tol
+    from the curve (Wang's bound)."""
     subs = []
     pts, cur, start = [], None, None
     for s in segs:
@@ -486,13 +495,16 @@ def flatten(segs, steps=12):
             pts.append(s[1])
             cur = s[1]
         elif s[0] == 'C':
-            p0 = cur
-            for k in range(1, steps + 1):
-                t = k / float(steps)
+            p0, p1, p2, p3 = cur, s[1], s[2], s[3]
+            dd = max(math.hypot(p0[0] - 2 * p1[0] + p2[0], p0[1] - 2 * p1[1] + p2[1]),
+                     math.hypot(p1[0] - 2 * p2[0] + p3[0], p1[1] - 2 * p2[1] + p3[1]))
+            n = max(1, min(256, int(math.ceil(math.sqrt(0.75 * dd / tol))))) if tol > 0 else 12
+            for k in range(1, n + 1):
+                t = k / float(n)
                 u = 1 - t
-                pts.append((u ** 3 * p0[0] + 3 * u * u * t * s[1][0] + 3 * u * t * t * s[2][0] + t ** 3 * s[3][0],
-                            u ** 3 * p0[1] + 3 * u * u * t * s[1][1] + 3 * u * t * t * s[2][1] + t ** 3 * s[3][1]))
-            cur = s[3]
+                pts.append((u ** 3 * p0[0] + 3 * u * u * t * p1[0] + 3 * u * t * t * p2[0] + t ** 3 * p3[0],
+                            u ** 3 * p0[1] + 3 * u * u * t * p1[1] + 3 * u * t * t * p2[1] + t ** 3 * p3[1]))
+            cur = p3
         elif s[0] == 'Z':
             if len(pts) > 1:
                 subs.append((pts, True))
@@ -504,111 +516,281 @@ def flatten(segs, steps=12):
     return subs
 
 
-def poly_area(p):
-    return 0.5 * sum(p[i][0] * p[(i + 1) % len(p)][1] - p[(i + 1) % len(p)][0] * p[i][1] for i in range(len(p)))
+def ring_region(rings, rule='nonzero'):
+    """A region from closed polygons. Repeated end points and rings with fewer than 3 points are dropped."""
+    out = []
+    for r in rings:
+        r = [p for i, p in enumerate(r) if i == 0 or p != r[i - 1]]
+        if len(r) > 1 and r[0] == r[-1]:
+            r = r[:-1]
+        if len(r) >= 3:
+            out.append(r)
+    boxes = [(min(p[0] for p in r), min(p[1] for p in r), max(p[0] for p in r), max(p[1] for p in r)) for r in out]
+    return ('rings', out, 'evenodd' if rule == 'evenodd' else 'nonzero', boxes)
 
 
-def is_convex(p):
-    n = len(p)
-    sign = 0
-    for i in range(n):
-        a, b, c = p[i], p[(i + 1) % n], p[(i + 2) % n]
-        cr = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0])
-        if abs(cr) < 1e-9:
+def region_rings(reg):
+    if reg[0] == 'rings':
+        return list(reg[1])
+    return [r for sub in reg[1] for r in region_rings(sub)]
+
+
+def region_has(reg, p):
+    """True when the point p is inside the region (a point on an edge may count either way)."""
+    if reg[0] == 'and':
+        return all(region_has(r, p) for r in reg[1])
+    if reg[0] == 'or':
+        return any(region_has(r, p) for r in reg[1])
+    x, y = p
+    w = 0
+    for ring, (x0, y0, x1, y1) in zip(reg[1], reg[3]):
+        if y < y0 or y > y1 or x > x1:
             continue
-        s = 1 if cr > 0 else -1
-        if sign and s != sign:
-            return False
-        sign = s
-    return True
+        n = len(ring)
+        for i in range(n):
+            a, b = ring[i], ring[(i + 1) % n]
+            if a[1] <= y < b[1]:
+                if (b[0] - a[0]) * (y - a[1]) - (x - a[0]) * (b[1] - a[1]) > 0:
+                    w += 1
+            elif b[1] <= y < a[1]:
+                if (b[0] - a[0]) * (y - a[1]) - (x - a[0]) * (b[1] - a[1]) < 0:
+                    w -= 1
+    return (w % 2 == 1) if reg[2] == 'evenodd' else w != 0
 
 
-def inside(p, clip, eps=1e-6):
-    """True when the point p is inside the convex polygon clip (counter-clockwise or clockwise)."""
-    sgn = 1 if poly_area(clip) > 0 else -1
-    n = len(clip)
-    for i in range(n):
-        a, b = clip[i], clip[(i + 1) % n]
-        if sgn * ((b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])) < -eps:
-            return False
-    return True
+def _edges(rings):
+    return [(r[i], r[(i + 1) % len(r)]) for r in rings for i in range(len(r))]
 
 
-def clip_polygon(subject, clip):
-    """Sutherland-Hodgman. Both polygons are lists of points, clip is convex."""
-    sgn = 1 if poly_area(clip) > 0 else -1
-    out = list(subject)
-    n = len(clip)
-    for i in range(n):
-        a, b = clip[i], clip[(i + 1) % n]
-        if not out:
-            break
-        inp, out = out, []
-
-        def side(p):
-            return sgn * ((b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]))
-
-        for j in range(len(inp)):
-            p, q = inp[j], inp[(j + 1) % len(inp)]
-            sp, sq = side(p), side(q)
-            if sp >= 0:
-                out.append(p)
-            if (sp >= 0) != (sq >= 0):
-                t = sp / (sp - sq)
-                out.append((p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])))
-    return out
+def _extent(rings):
+    xs = [p[0] for r in rings for p in r]
+    ys = [p[1] for r in rings for p in r]
+    return max(max(xs) - min(xs), max(ys) - min(ys), 1e-9) if xs else 1.0
 
 
-def clip_polyline(pts, closed, clip):
-    """Cyrus-Beck per segment. Returns a list of polylines that lie inside the convex polygon clip."""
-    sgn = 1 if poly_area(clip) > 0 else -1
-    seq = list(pts) + ([pts[0]] if closed else [])
-    pieces = []
-    cur = []
-    n = len(clip)
-    for i in range(len(seq) - 1):
-        p, q = seq[i], seq[i + 1]
-        t0, t1 = 0.0, 1.0
-        dx, dy = q[0] - p[0], q[1] - p[1]
-        ok = True
-        for j in range(n):
-            a, b = clip[j], clip[(j + 1) % n]
-            ex, ey = b[0] - a[0], b[1] - a[1]
-            # inside when sgn * cross(e, x - a) >= 0
-            num_ = sgn * (ex * (p[1] - a[1]) - ey * (p[0] - a[0]))
-            den = sgn * (ex * dy - ey * dx)
-            if abs(den) < 1e-12:
-                if num_ < -1e-9:
+def _cross_points(e, f, tol):
+    """Where the segments e and f meet: a list of (t on e, u on f, point). Collinear overlaps give their ends."""
+    (p, p2), (q, q2) = e, f
+    rx, ry = p2[0] - p[0], p2[1] - p[1]
+    sx, sy = q2[0] - q[0], q2[1] - q[1]
+    lr, ls = math.hypot(rx, ry), math.hypot(sx, sy)
+    if lr == 0 or ls == 0:
+        return []
+    qpx, qpy = q[0] - p[0], q[1] - p[1]
+    den = rx * sy - ry * sx
+    if abs(den) <= 1e-12 * lr * ls:
+        if abs(qpx * ry - qpy * rx) / lr > tol:
+            return []
+        out = []
+        for pt in (q, q2):
+            t = ((pt[0] - p[0]) * rx + (pt[1] - p[1]) * ry) / (lr * lr)
+            if -tol / lr <= t <= 1 + tol / lr:
+                out.append((min(1.0, max(0.0, t)), None, pt))
+        for pt in (p, p2):
+            u = ((pt[0] - q[0]) * sx + (pt[1] - q[1]) * sy) / (ls * ls)
+            if -tol / ls <= u <= 1 + tol / ls:
+                out.append((None, min(1.0, max(0.0, u)), pt))
+        return out
+    t = (qpx * sy - qpy * sx) / den
+    u = (qpx * ry - qpy * rx) / den
+    if t < -tol / lr or t > 1 + tol / lr or u < -tol / ls or u > 1 + tol / ls:
+        return []
+    t, u = min(1.0, max(0.0, t)), min(1.0, max(0.0, u))
+    return [(t, u, (p[0] + t * rx, p[1] + t * ry))]
+
+
+def _sweep_pairs(edges, other=None, pad=0.0):
+    """Pairs of indices (i, j) of edges whose boxes overlap (within one list, or i in edges and j in other)."""
+    def box(e):
+        return (min(e[0][0], e[1][0]) - pad, min(e[0][1], e[1][1]) - pad,
+                max(e[0][0], e[1][0]) + pad, max(e[0][1], e[1][1]) + pad)
+    items = [(box(e), 0, i) for i, e in enumerate(edges)]
+    if other is not None:
+        items += [(box(e), 1, j) for j, e in enumerate(other)]
+    items.sort(key=lambda it: it[0][0])
+    active = []
+    for b, side, i in items:
+        active = [a for a in active if a[0][2] >= b[0]]
+        for a in active:
+            if a[0][1] <= b[3] and b[1] <= a[0][3] and (other is None or a[1] != side):
+                yield (a[2], i) if (other is None or a[1] == 0) else (i, a[2])
+        active.append((b, side, i))
+
+
+def boolean_rings(reg):
+    """The rings that bound the region reg, and whether every ring closed (False: do not trust the result)."""
+    rings = region_rings(reg)
+    if not rings:
+        return [], True
+    ext = _extent(rings)
+    tol, delta = ext * 1e-9, ext * 1e-7
+    grid, verts = {}, []
+
+    def vid(p):
+        cx, cy = int(math.floor(p[0] / tol)), int(math.floor(p[1] / tol))
+        for i in (-1, 0, 1):
+            for j in (-1, 0, 1):
+                for k in grid.get((cx + i, cy + j), ()):
+                    v = verts[k]
+                    if abs(v[0] - p[0]) <= tol and abs(v[1] - p[1]) <= tol:
+                        return k
+        verts.append(p)
+        grid.setdefault((cx, cy), []).append(len(verts) - 1)
+        return len(verts) - 1
+
+    edges = [e for e in _edges(rings) if abs(e[0][0] - e[1][0]) + abs(e[0][1] - e[1][1]) > tol]
+    splits = [[(0.0, vid(a)), (1.0, vid(b))] for a, b in edges]
+    for i, j in _sweep_pairs(edges, pad=tol):
+        for t, u, pt in _cross_points(edges[i], edges[j], tol):
+            v = vid(pt)
+            if t is not None:
+                splits[i].append((t, v))
+            if u is not None:
+                splits[j].append((u, v))
+    bound = set()
+    for sp in splits:
+        sp.sort()
+        ids = [v for _, v in sp]
+        for a, b in zip(ids, ids[1:]):
+            if a == b:
+                continue
+            (ax, ay), (bx, by) = verts[a], verts[b]
+            ln = math.hypot(bx - ax, by - ay)
+            if ln == 0:
+                continue
+            mx, my, nx, ny = (ax + bx) / 2, (ay + by) / 2, -(by - ay) / ln * delta, (bx - ax) / ln * delta
+            left, right = region_has(reg, (mx + nx, my + ny)), region_has(reg, (mx - nx, my - ny))
+            if left != right:
+                bound.add((a, b) if left else (b, a))
+    nxt = {}
+    for a, b in bound:
+        nxt.setdefault(a, []).append(b)
+    out, ok = [], True
+    for a0 in list(nxt):
+        while nxt.get(a0):
+            ring, cur = [a0], nxt[a0].pop()
+            while cur != a0:
+                ring.append(cur)
+                if not nxt.get(cur):
                     ok = False
                     break
+                cur = nxt[cur].pop()
+            pts = _simplify([verts[k] for k in ring], tol)
+            if len(pts) >= 3:
+                out.append(pts)
+    return out, ok
+
+
+def _simplify(pts, tol):
+    """Drop the points that lie on the straight line between their neighbours."""
+    changed = True
+    while changed and len(pts) > 3:
+        changed = False
+        out = []
+        n = len(pts)
+        for i in range(n):
+            a, b, c = out[-1] if out else pts[i - 1], pts[i], pts[(i + 1) % n]
+            ab = math.hypot(c[0] - a[0], c[1] - a[1])
+            cr = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+            dot = (b[0] - a[0]) * (c[0] - b[0]) + (b[1] - a[1]) * (c[1] - b[1])
+            if ab > 0 and abs(cr) / ab <= tol and dot >= 0:
+                changed = True
                 continue
-            t = -num_ / den
-            if den > 0:
-                t0 = max(t0, t)
-            else:
-                t1 = min(t1, t)
-            if t0 > t1:
-                ok = False
-                break
-        if not ok:
-            if len(cur) > 1:
-                pieces.append(cur)
-            cur = []
-            continue
-        a_ = (p[0] + t0 * dx, p[1] + t0 * dy)
-        b_ = (p[0] + t1 * dx, p[1] + t1 * dy)
-        if cur and abs(cur[-1][0] - a_[0]) < 1e-7 and abs(cur[-1][1] - a_[1]) < 1e-7:
-            cur.append(b_)
-        else:
-            if len(cur) > 1:
-                pieces.append(cur)
-            cur = [a_, b_]
-        if t1 < 1.0:
+            out.append(b)
+        pts = out
+    return pts
+
+
+def clip_lines(lines, reg):
+    """Cut polylines (lists of points) with a region. Returns the pieces inside it; a piece that runs along the edge
+    of the region is kept, as SVG keeps the half of its stroke that is inside."""
+    rings = region_rings(reg)
+    cedges = _edges(rings)
+    ext = _extent(rings + [p for p in lines if p])
+    tol, delta = ext * 1e-9, ext * 1e-7
+    pieces = []
+    for pts in lines:
+        segs = list(zip(pts, pts[1:]))
+        cuts = [[0.0, 1.0] for _ in segs]
+        for i, j in _sweep_pairs(segs, cedges, pad=tol):
+            for t, u, pt in _cross_points(segs[i], cedges[j], tol):
+                if t is not None:
+                    cuts[i].append(t)
+        cur = []
+        for (p, q), ts in zip(segs, cuts):
+            ts = sorted(set(ts))
+            dx, dy = q[0] - p[0], q[1] - p[1]
+            ln = math.hypot(dx, dy) or 1.0
+            nx, ny = -dy / ln * delta, dx / ln * delta
+            for t0, t1 in zip(ts, ts[1:]):
+                a = (p[0] + t0 * dx, p[1] + t0 * dy)
+                b = (p[0] + t1 * dx, p[1] + t1 * dy)
+                m = ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)
+                keep = (region_has(reg, m) or region_has(reg, (m[0] + nx, m[1] + ny))
+                        or region_has(reg, (m[0] - nx, m[1] - ny)))
+                if keep:
+                    if cur and abs(cur[-1][0] - a[0]) <= tol and abs(cur[-1][1] - a[1]) <= tol:
+                        cur.append(b)
+                    else:
+                        if len(cur) > 1:
+                            pieces.append(cur)
+                        cur = [a, b]
+                elif len(cur) > 1:
+                    pieces.append(cur)
+                    cur = []
+                else:
+                    cur = []
+        if len(cur) > 1:
             pieces.append(cur)
-            cur = []
-    if len(cur) > 1:
-        pieces.append(cur)
     return pieces
+
+
+def region_covers(reg, rings, rule, lines):
+    """True when the region reg holds the whole of the area rings (with its fill rule) and the polylines lines: then
+    a clip with that region changes nothing."""
+    crings = region_rings(reg)
+    allr = crings + rings + [p for p in lines if p]
+    ext = _extent(allr)
+    tol, delta = ext * 1e-9, ext * 1e-7
+
+    def has(p):
+        return any(region_has(reg, (p[0] + dx, p[1] + dy)) for dx, dy in ((0, 0), (delta, 0), (-delta, 0),
+                                                                            (0, delta), (0, -delta)))
+    sedges = _edges(rings) + [e for p in lines for e in zip(p, p[1:])]
+    for a, b in sedges:
+        if not (has(a) and has(((a[0] + b[0]) / 2, (a[1] + b[1]) / 2))):
+            return False
+    if sedges and not has(sedges[-1][1]):
+        return False
+    cedges = _edges(crings)
+    for i, j in _sweep_pairs(sedges, cedges, pad=tol):
+        for t, u, _ in _cross_points(sedges[i], cedges[j], tol):
+            if t is not None and u is not None and 1e-9 < t < 1 - 1e-9 and 1e-9 < u < 1 - 1e-9:
+                return False
+    if rings:
+        sub = ring_region(rings, rule)
+        for r in crings:
+            for p in r:
+                if all(region_has(sub, (p[0] + dx, p[1] + dy)) for dx, dy in ((delta, 0), (-delta, 0), (0, delta),
+                                                                                (0, -delta))):
+                    return False
+    return True
+
+
+def lines_near(lines, reg, dist):
+    """True when a polyline comes closer than dist to an edge of the region (its stroke then reaches past the edge)."""
+    def seg_dist(p, a, b):
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        dd = dx * dx + dy * dy
+        t = 0.0 if dd == 0 else max(0.0, min(1.0, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / dd))
+        return math.hypot(p[0] - a[0] - t * dx, p[1] - a[1] - t * dy)
+    sedges = [e for p in lines for e in zip(p, p[1:])]
+    cedges = _edges(region_rings(reg))
+    for i, j in _sweep_pairs(sedges, cedges, pad=dist / 2):
+        e, f = sedges[i], cedges[j]
+        if min(seg_dist(e[0], *f), seg_dist(e[1], *f), seg_dist(f[0], *e), seg_dist(f[1], *e)) < dist:
+            return True
+    return False
 
 
 def rrect_segs(x, y, w, h, rx, ry):
@@ -1195,7 +1377,7 @@ class Converter:
         if overflow not in ('visible', 'auto'):
             # the marker is cut at its viewport, as in SVG
             box = [mat_apply(Mv, x, y) for x, y in ((0, 0), (mw, 0), (mw, mh), (0, mh))]
-            sm['_clips'] = list(sm.get('_clips', [])) + [box]
+            sm['_clips'] = list(sm.get('_clips', [])) + [ring_region([box])]
         self._in_marker.add(id(mk))
         try:
             items = self.walk(mk, mat_mul(Mv, vbm), sm, MAX_GROUP_DEPTH)
@@ -1220,16 +1402,38 @@ class Converter:
         if not shear_ok or flip:
             self.warn['image: sheared or mirrored, dropped'] += 1
             return None
-        data = base64.b64decode(m.group(2))
-        _, rid = self.slide_part.get_or_add_image_part(io.BytesIO(data))
         cx_, cy_ = mat_apply(M, x + w / 2.0, y + h / 2.0)
         W, H = w * sx, h * sy
+        geom = '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>'
+        if st.get('_clips'):
+            how = self.box_clip(st, rot_corners(cx_ - W / 2, cy_ - H / 2, W, H, rot))
+            if how == 'outside':
+                return None
+            if how is None:
+                self.warn['clip-path dropped (geometry could not be cut)'] += 1
+            elif how != 'inside':
+                # a picture can have any outline: the clip becomes its geometry, in the picture's unrotated frame
+                c, s_ = math.cos(-rot), math.sin(-rot)
+                parts = []
+                for r in how:
+                    q = [(c * (px - cx_) - s_ * (py - cy_) + W / 2, s_ * (px - cx_) + c * (py - cy_) + H / 2)
+                         for px, py in r]
+                    parts.append('<a:moveTo><a:pt x="%d" y="%d"/></a:moveTo>' % (round(q[0][0]), round(q[0][1]))
+                                 + ''.join('<a:lnTo><a:pt x="%d" y="%d"/></a:lnTo>' % (round(a), round(b))
+                                           for a, b in q[1:]) + '<a:close/>')
+                geom = ('<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l="0" t="0" r="r" b="b"/>'
+                        '<a:pathLst><a:path w="%d" h="%d">%s</a:path></a:pathLst></a:custGeom>'
+                        % (max(1, round(W)), max(1, round(H)), ''.join(parts)))
+                self.stats['pictures cut to their clip'] += 1
+        data = base64.b64decode(m.group(2))
+        _, rid = self.slide_part.get_or_add_image_part(io.BytesIO(data))
         sid = self.new_id()
         rot_attr = ' rot="%d"' % round((math.degrees(rot) % 360) * 60000) if abs(rot) > 1e-9 else ''
         xml = ('<p:pic><p:nvPicPr><p:cNvPr id="%d" name=%s/><p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr><p:nvPr/></p:nvPicPr>'
                '<p:blipFill><a:blip r:embed="%s"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>'
-               '<p:spPr><a:xfrm%s><a:off x="%d" y="%d"/><a:ext cx="%d" cy="%d"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>'
-               % (sid, quoteattr(self.name_of(el, 'image')), rid, rot_attr, round(cx_ - W / 2), round(cy_ - H / 2), round(W), round(H)))
+               '<p:spPr><a:xfrm%s><a:off x="%d" y="%d"/><a:ext cx="%d" cy="%d"/></a:xfrm>%s</p:spPr></p:pic>'
+               % (sid, quoteattr(self.name_of(el, 'image')), rid, rot_attr, round(cx_ - W / 2), round(cy_ - H / 2), round(W), round(H),
+                  geom))
         self.stats['pictures'] += 1
         return xml, rot_bbox(cx_ - W / 2, cy_ - H / 2, W, H, rot)
 
@@ -1326,12 +1530,6 @@ class Converter:
         lines, size0 = self.collect_lines(el, st)
         if not lines:
             return None
-        if st.get('_clips'):
-            inv = mat_inv(M)
-            ax_, ay_ = mat_apply(M, lines[0]['x'], num(el.get('y')))
-            if not all(inside((ax_, ay_), poly) for poly in st['_clips']):
-                self.warn['text outside its clip path dropped'] += 1
-                return None
         if st.get('paint-order', '').startswith('stroke') and st.get('stroke', 'none') != 'none':
             self.approx['text halo (paint-order stroke) dropped'] += 1
         sx, sy, rot, shear_ok, flip = decompose(M)
@@ -1404,6 +1602,12 @@ class Converter:
             lnspc = '<a:lnSpc><a:spcPct val="%d"/></a:lnSpc><a:spcBef><a:spcPts val="0"/></a:spcBef>' % (round(p * 100000) if len(lines) > 1 else 100000)
             end_sz = max(100, round(lsize[li] * s / EMU_PT * 100))
             paras.append('<a:p><a:pPr algn="%s">%s</a:pPr>%s<a:endParaRPr lang="en-US" sz="%d" dirty="0"/></a:p>' % (algn, lnspc, ''.join(runs), end_sz))
+        if st.get('_clips'):
+            how = self.box_clip(st, rot_corners(csx - W / 2, csy - H / 2, W, H, rot))
+            if how == 'outside':
+                return None
+            if how != 'inside':
+                self.warn['clip-path dropped (text partly clipped, drawn whole)'] += 1
         content = ' / '.join(''.join(r['text'] for r in ln['runs']) for ln in lines)
         sid = self.new_id()
         name = self.name_of(el, 'Text') if (el.get('data-name') or el.get('id')) else 'Text: ' + content[:40]
@@ -1455,12 +1659,10 @@ class Converter:
             Mc = mat_mul(M, parse_transform(ch.get('transform')))
             cpid = url_id(ch.get('clip-path'))
             if cpid:
-                poly = self.clip_polygon_of(cpid, Mc)
+                reg = self.clip_region(cpid, Mc, ch, tag)
                 st = dict(st)
-                if poly:
-                    st['_clips'] = list(st.get('_clips', [])) + [poly]
-                else:
-                    self.warn['clip-path dropped (not a single convex shape)'] += 1
+                if reg is not None:
+                    st['_clips'] = list(st.get('_clips', [])) + [reg]
             try:
                 if tag == 'g' or tag == 'a':
                     out.extend(self.emit_group(ch, st, Mc, depth))
@@ -1498,83 +1700,168 @@ class Converter:
             return parse_path(el.get('d', ''))
         return []
 
-    def clip_polygon_of(self, cpid, M):
-        """The clip path as one convex polygon in slide EMU, or None when it is not that."""
+    def clip_region(self, cpid, M, el, tag, seen=()):
+        """The clip path cpid as a region in slide EMU, for the element el drawn with the matrix M. None (and a
+        warning) when it cannot be built: then the element is drawn whole."""
         cp = self.defs.get(cpid)
-        if cp is None or local(cp.tag) != 'clipPath':
+        if cp is None or local(cp.tag) != 'clipPath' or cpid in seen:
+            self.warn['clip-path dropped (unknown id)'] += 1
             return None
-        kids = [c for c in cp if isinstance(c.tag, str) and local(c.tag) in ('rect', 'circle', 'ellipse', 'path', 'polygon')]
-        if len(kids) != 1:
-            return None
-        k = kids[0]
-        Mk = mat_mul(mat_mul(M, parse_transform(cp.get('transform'))), parse_transform(k.get('transform')))
+        seen = tuple(seen) + (cpid,)
+        if cp.get('clipPathUnits') == 'objectBoundingBox':
+            bb = self.user_bbox(el, tag)
+            if bb is None or bb[2] <= bb[0] or bb[3] <= bb[1]:
+                self.warn['clip-path dropped (objectBoundingBox of an element with no area)'] += 1
+                return None
+            M = mat_mul(M, (bb[2] - bb[0], 0.0, 0.0, bb[3] - bb[1], bb[0], bb[1]))
+        Mcp = mat_mul(M, parse_transform(cp.get('transform')))
+        rule0 = cp.get('clip-rule') or style_prop(cp, 'clip-rule') or 'nonzero'
+        parts = []
+        for k in cp:
+            if not isinstance(k.tag, str):
+                continue
+            kt = local(k.tag)
+            if k.get('display') == 'none' or style_prop(k, 'display') == 'none':
+                continue
+            Mk = mat_mul(Mcp, parse_transform(k.get('transform')))
+            src = k
+            if kt == 'use':
+                href = k.get('{%s}href' % XLINK) or k.get('href') or ''
+                src = self.defs.get(href[1:]) if href.startswith('#') else None
+                if src is None:
+                    continue
+                Mk = mat_mul(mat_mul(Mk, (1, 0, 0, 1, num(k.get('x')), num(k.get('y')))),
+                             parse_transform(src.get('transform')))
+                kt = local(src.tag)
+            if kt == 'text':
+                self.warn['clip-path dropped (text in a clip path)'] += 1
+                return None
+            if kt not in ('rect', 'circle', 'ellipse', 'path', 'polygon', 'polyline'):
+                continue                # SVG ignores anything else inside a clipPath
+            try:
+                segs = self.shape_segs(src, kt)
+            except ValueError:
+                continue
+            rings = [[mat_apply(Mk, x, y) for x, y in pts] for pts, _ in flatten(segs, FLAT_TOL / max(
+                1e-9, math.sqrt(abs(Mk[0] * Mk[3] - Mk[1] * Mk[2]))))]
+            rule = k.get('clip-rule') or style_prop(k, 'clip-rule') or rule0
+            part = ring_region(rings, rule)
+            kid = url_id(k.get('clip-path'))
+            if kid:
+                sub = self.clip_region(kid, Mcp, k, kt, seen)
+                if sub is None:
+                    return None
+                part = ('and', [part, sub])
+            parts.append(part)
+        reg = ('or', parts)
+        cid = url_id(cp.get('clip-path'))
+        if cid:
+            sub = self.clip_region(cid, M, el, tag, seen)
+            if sub is None:
+                return None
+            reg = ('and', [reg, sub])
+        return reg
+
+    def user_bbox(self, el, tag, M=(1.0, 0.0, 0.0, 1.0, 0.0, 0.0)):
+        """Bounding box (x0, y0, x1, y1) of the geometry of el in its own user space (after M), or None."""
+        if tag in ('g', 'a', 'use', 'svg', 'symbol'):
+            kids = list(el)
+            if tag == 'use':
+                href = el.get('{%s}href' % XLINK) or el.get('href') or ''
+                tgt = self.defs.get(href[1:]) if href.startswith('#') else None
+                kids = [tgt] if tgt is not None else []
+                M = mat_mul(M, (1, 0, 0, 1, num(el.get('x')), num(el.get('y'))))
+            boxes = []
+            for k in kids:
+                if isinstance(k.tag, str) and local(k.tag) not in SKIP_TAGS:
+                    b = self.user_bbox(k, local(k.tag), mat_mul(M, parse_transform(k.get('transform'))))
+                    if b:
+                        boxes.append(b)
+            if not boxes:
+                return None
+            return (min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes),
+                    max(b[3] for b in boxes))
         try:
-            subs = flatten(self.shape_segs(k, local(k.tag)), 16)
+            segs = self.shape_segs(el, tag)
         except ValueError:
             return None
-        if len(subs) != 1:
+        if not segs:
             return None
-        poly = [mat_apply(Mk, x, y) for x, y in subs[0][0]]
-        if len(poly) > 1 and poly[0] == poly[-1]:
-            poly = poly[:-1]
-        if len(poly) < 3 or not is_convex(poly):
-            return None
-        return poly
+        return segs_bbox([s if s[0] == 'Z' else (s[0],) + tuple(mat_apply(M, *p) for p in s[1:]) for s in segs])
+
+    def clip_of(self, st):
+        """The region that clips an element: the intersection of its own clip and its ancestors' clips."""
+        return st['_clips'][0] if len(st['_clips']) == 1 else ('and', list(st['_clips']))
+
+    def box_clip(self, st, corners):
+        """How the clip of st meets the box corners (slide EMU): 'inside', 'outside' or the rings of the overlap."""
+        reg = self.clip_of(st)
+        if region_covers(reg, [corners], 'nonzero', []):
+            self.stats['clips with no effect'] += 1
+            return 'inside'
+        rings, ok = boolean_rings(('and', [ring_region([corners]), reg]))
+        if not rings and ok:
+            self.stats['objects hidden by their clip'] += 1
+            return 'outside'
+        return rings if ok else None
 
     def emit_clipped(self, el, tag, st, M):
-        """Cut the geometry of a leaf with the convex clip polygons. Returns False when nothing needs cutting."""
+        """Cut the geometry of a leaf with its clip region. Returns False when the clip changes nothing (or cannot be
+        applied: then the leaf is drawn whole and the clip counted as dropped)."""
         inv = mat_inv(M)
-        if inv is None:
-            return False
-        clips = [[mat_apply(inv, x, y) for x, y in poly] for poly in st['_clips']]
         try:
             segs = self.shape_segs(el, tag)
         except ValueError:
             return False
-        subs = flatten(segs, 12)
-        if not subs:
-            return None
-        if all(inside(p, c) for c in clips for pts, _ in subs for p in pts):
+        if not segs or inv is None:
             return False
+        reg = self.clip_of(st)
+        scale = math.sqrt(abs(M[0] * M[3] - M[1] * M[2]))
+        tsegs = [s if s[0] == 'Z' else (s[0],) + tuple(mat_apply(M, *p) for p in s[1:]) for s in segs]
+        subs = flatten(tsegs)
         has_fill = parse_color(st.get('fill', '#000000')) is not None or url_id(st.get('fill', ''))
-        has_stroke = (parse_color(st.get('stroke', 'none')) is not None or url_id(st.get('stroke', ''))) and num(st.get('stroke-width'), 1.0) > 0
-        closed_shape = tag in ('rect', 'circle', 'ellipse', 'polygon') or any(cl for _, cl in subs)
+        sw = num(st.get('stroke-width'), 1.0)
+        has_stroke = (parse_color(st.get('stroke', 'none')) is not None or url_id(st.get('stroke', ''))) and sw > 0
+        rule = st.get('fill-rule', 'nonzero')
+        rings = [pts for pts, _ in subs if len(pts) >= 3] if has_fill and tag != 'line' else []
+        lines = [pts + [pts[0]] if closed else pts for pts, closed in subs] if has_stroke else []
+        if region_covers(reg, rings, rule, lines):
+            if lines and lines_near(lines, reg, sw * scale / 2):
+                self.approx['clip: stroke reaching past the clip edge kept'] += 1
+            else:
+                self.stats['clips with no effect'] += 1
+            return False
+        fill_rings, ok = boolean_rings(('and', [ring_region(rings, rule), reg])) if rings else ([], True)
+        pieces = clip_lines(lines, reg) if lines else []
+        if not ok:
+            self.warn['clip-path dropped (geometry could not be cut)'] += 1
+            return False
+        if not fill_rings and not pieces:
+            self.stats['objects hidden by their clip'] += 1
+            return None
         ub = segs_bbox(segs)
         ubox = (ub[0], ub[1], ub[2] - ub[0], ub[3] - ub[1])
         items = []
-        if has_fill and closed_shape:
+        if fill_rings:
             fsegs = []
-            for pts, closed in subs:
-                poly = pts[:-1] if len(pts) > 1 and pts[0] == pts[-1] else pts
-                for c in clips:
-                    poly = clip_polygon(poly, c) if poly else []
-                if len(poly) >= 3:
-                    fsegs += [('M', poly[0])] + [('L', q) for q in poly[1:]] + [('Z',)]
-            if fsegs:
-                s2 = dict(st)
-                s2['stroke'] = 'none'
-                r = self.emit_segments(el, s2, M, fsegs, ubox_ref=ubox)
-                if r:
-                    items.append(r)
-        if has_stroke:
+            for r in fill_rings:
+                r = [mat_apply(inv, x, y) for x, y in r]
+                fsegs += [('M', r[0])] + [('L', q) for q in r[1:]] + [('Z',)]
+            s2 = dict(st)
+            s2['stroke'] = 'none'
+            r = self.emit_segments(el, s2, M, fsegs, ubox_ref=ubox)
+            if r:
+                items.append(r)
+        if pieces:
             ssegs = []
-            for pts, closed in subs:
-                pieces = [pts]
-                closed_flags = [closed]
-                for c in clips:
-                    newp = []
-                    for pc, cl in zip(pieces, closed_flags):
-                        newp += [(q, False) for q in clip_polyline(pc, cl, c)]
-                    pieces = [q for q, _ in newp]
-                    closed_flags = [False] * len(pieces)
-                for pc in pieces:
-                    ssegs += [('M', pc[0])] + [('L', q) for q in pc[1:]]
-            if ssegs:
-                s2 = dict(st)
-                s2['fill'] = 'none'
-                r = self.emit_segments(el, s2, M, ssegs, ubox_ref=ubox)
-                if r:
-                    items.append(r)
+            for pc in pieces:
+                pc = [mat_apply(inv, x, y) for x, y in pc]
+                ssegs += [('M', pc[0])] + [('L', q) for q in pc[1:]]
+            s2 = dict(st)
+            s2['fill'] = 'none'
+            r = self.emit_segments(el, s2, M, ssegs, ubox_ref=ubox)
+            if r:
+                items.append(r)
         self.stats['shapes cut by a clip path'] += 1
         if not items:
             return None
@@ -1718,6 +2005,14 @@ def ellipse_segs(cx, cy, rx, ry):
             ('C', (cx - k * rx, cy + ry), (cx - rx, cy + k * ry), (cx - rx, cy)),
             ('C', (cx - rx, cy - k * ry), (cx - k * rx, cy - ry), (cx, cy - ry)),
             ('C', (cx + k * rx, cy - ry), (cx + rx, cy - k * ry), (cx + rx, cy)), ('Z',)]
+
+
+def rot_corners(x, y, w, h, rot):
+    """The corners of the box (x, y, w, h) turned by rot about its centre."""
+    cx, cy = x + w / 2.0, y + h / 2.0
+    c, s = math.cos(rot), math.sin(rot)
+    return [(cx + c * px - s * py, cy + s * px + c * py) for px, py in ((-w / 2, -h / 2), (w / 2, -h / 2),
+                                                                        (w / 2, h / 2), (-w / 2, h / 2))]
 
 
 def rot_bbox(x, y, w, h, rot):
