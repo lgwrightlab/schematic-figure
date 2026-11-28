@@ -1226,6 +1226,20 @@ class Converter:
         fx, fy, fw, fh = self.fit
         self.k = fw / vw
         self.m0 = (self.k, 0.0, 0.0, fh / vh, fx - vx * self.k, fy - vy * fh / vh)
+        self.viewport = None
+        if (root.get('overflow') or style_prop(root, 'overflow') or 'hidden') not in ('visible', 'auto'):
+            # SVG cuts the drawing at the outermost viewport: the viewBox, or with an absolute width and height the
+            # area they show (larger than the viewBox with meet, smaller with slice)
+            ux0, uy0, ux1, uy1 = vx, vy, vx + vw, vy + vh
+            w, h = root.get('width'), root.get('height')
+            if len(vb) == 4 and w and h and not w.strip().endswith('%') and not h.strip().endswith('%'):
+                vm = viewbox_matrix(root.get('viewBox'), num(w), num(h), root.get('preserveAspectRatio'))
+                vi = mat_inv(vm) if vm else None
+                if vi and num(w) > 0 and num(h) > 0:
+                    (ax, ay), (bx, by) = mat_apply(vi, 0, 0), mat_apply(vi, num(w), num(h))
+                    ux0, uy0, ux1, uy1 = min(ax, bx), min(ay, by), max(ax, bx), max(ay, by)
+            (ex0, ey0), (ex1, ey1) = mat_apply(self.m0, ux0, uy0), mat_apply(self.m0, ux1, uy1)
+            self.viewport = (min(ex0, ex1), min(ey0, ey1), max(ex0, ex1), max(ey0, ey1))
 
     # -- ids and names
     def new_id(self):
@@ -1857,6 +1871,8 @@ class Converter:
                         '<a:pathLst><a:path w="%d" h="%d">%s</a:path></a:pathLst></a:custGeom>'
                         % (max(1, round(W)), max(1, round(H)), ''.join(parts)))
                 self.stats['pictures cut to their clip'] += 1
+                if st.get('_viewport'):
+                    self.clip_count(st, 'cut')
         _, rid = self.slide_part.get_or_add_image_part(io.BytesIO(data))
         sid = self.new_id()
         rot_attr = ' rot="%d"' % round((math.degrees(rot) % 360) * 60000) if abs(rot) > 1e-9 else ''
@@ -2116,11 +2132,23 @@ class Converter:
         else:
             back, front = None, self.text_paras(lines, st, s, algn, marg, lsize, p, outline, True)
         if st.get('_clips'):
-            how = self.box_clip(st, rot_corners(csx - W / 2, csy - H / 2, W, H, rot))
+            corners = rot_corners(csx - W / 2, csy - H / 2, W, H, rot)
+            if st.get('_viewport'):
+                # against the figure's edge, the ink counts, not the box (which has room around the glyphs)
+                mw = max(widths)
+                ix0 = {'middle': ax - mw / 2.0, 'end': ax - mw}.get(anchor, ax)
+                iy0 = base0 - 0.75 * lsize[0]
+                iy1 = base0 + (pitch * (len(lines) - 1) if len(lines) > 1 else 0.0) + 0.21 * lsize[-1]
+                corners = [mat_apply(M, x_, y_) for x_, y_ in ((ix0, iy0), (ix0 + mw, iy0), (ix0 + mw, iy1),
+                                                                (ix0, iy1))]
+            how = self.box_clip(st, corners)
             if how == 'outside':
                 return None
             if how != 'inside':
-                self.warn['clip-path dropped (text partly clipped, drawn whole)'] += 1
+                if st.get('_viewport'):
+                    self.approx['text crossing the edge of the figure drawn whole'] += 1
+                else:
+                    self.warn['clip-path dropped (text partly clipped, drawn whole)'] += 1
         content = ' / '.join(''.join(r['text'] for r in ln['runs']) for ln in lines)
         name = self.name_of(el, None) or 'Text: ' + content[:40]
         boxes = [self.text_box(name + ' (halo)' if back else name, back, csx, csy, W, H, rot)] if back else []
@@ -2411,6 +2439,37 @@ class Converter:
             return None
         return segs_bbox([s if s[0] == 'Z' else (s[0],) + tuple(mat_apply(M, *p) for p in s[1:]) for s in segs])
 
+    def inside_viewport(self, el, tag, st, M):
+        """True when the object surely lies inside the root viewport (its control points, widened by its stroke),
+        so the viewport needs no work. Text and pictures are tested on their boxes later."""
+        if tag in ('text', 'image'):
+            return False
+        try:
+            segs = self.shape_segs(el, tag)
+        except ValueError:
+            return True
+        pts = [mat_apply(M, *q) for sg in segs if sg[0] != 'Z' for q in sg[1:]]
+        if not pts:
+            return True
+        pad = 0.0
+        if st.get('stroke', 'none') != 'none':
+            pad = num(st.get('stroke-width'), 1.0) * math.sqrt(abs(M[0] * M[3] - M[1] * M[2])) * max(
+                1.0, num(st.get('stroke-miterlimit'), 4.0) if st.get('stroke-linejoin', 'miter') == 'miter' else 1.0)
+        x0, y0, x1, y1 = self.viewport
+        return (min(p[0] for p in pts) - pad >= x0 and max(p[0] for p in pts) + pad <= x1
+                and min(p[1] for p in pts) - pad >= y0 and max(p[1] for p in pts) + pad <= y1)
+
+    def clip_count(self, st, kind):
+        """Count what a clip did: 'none' (no effect), 'hidden' (all outside) or 'cut'. The root viewport alone has
+        its own keys."""
+        if st.get('_viewport'):
+            key = {'hidden': 'objects outside the viewport', 'cut': 'objects cut by the viewport'}.get(kind)
+        else:
+            key = {'none': 'clips with no effect', 'hidden': 'objects hidden by their clip',
+                   'cut': 'shapes cut by a clip path'}[kind]
+        if key:
+            self.stats[key] += 1
+
     def clip_of(self, st):
         """The region that clips an element: the intersection of its own clip and its ancestors' clips."""
         return st['_clips'][0] if len(st['_clips']) == 1 else ('and', list(st['_clips']))
@@ -2419,11 +2478,11 @@ class Converter:
         """How the clip of st meets the box corners (slide EMU): 'inside', 'outside' or the rings of the overlap."""
         reg = self.clip_of(st)
         if region_covers(reg, [corners], 'nonzero', []):
-            self.stats['clips with no effect'] += 1
+            self.clip_count(st, 'none')
             return 'inside'
         rings, ok = boolean_rings(('and', [ring_region([corners]), reg]))
         if not rings and ok:
-            self.stats['objects hidden by their clip'] += 1
+            self.clip_count(st, 'hidden')
             return 'outside'
         return rings if ok else None
 
@@ -2451,7 +2510,7 @@ class Converter:
             if lines and lines_near(lines, reg, sw * scale / 2):
                 self.approx['clip: stroke reaching past the clip edge kept'] += 1
             else:
-                self.stats['clips with no effect'] += 1
+                self.clip_count(st, 'none')
             return False
         fill_rings, ok = boolean_rings(('and', [ring_region(rings, rule), reg])) if rings else ([], True)
         pieces = clip_lines(lines, reg) if lines else []
@@ -2459,7 +2518,7 @@ class Converter:
             self.warn['clip-path dropped (geometry could not be cut)'] += 1
             return False
         if not fill_rings and not pieces:
-            self.stats['objects hidden by their clip'] += 1
+            self.clip_count(st, 'hidden')
             return None
         ub = segs_bbox(segs)
         ubox = (ub[0], ub[1], ub[2] - ub[0], ub[3] - ub[1])
@@ -2484,7 +2543,7 @@ class Converter:
             r = self.emit_segments(el, s2, M, ssegs, ubox_ref=ubox)
             if r:
                 items.append(r)
-        self.stats['shapes cut by a clip path'] += 1
+        self.clip_count(st, 'cut')
         if not items:
             return None
         if len(items) == 1:
@@ -2639,6 +2698,11 @@ class Converter:
             self.warn['vertical writing-mode drawn horizontally'] += 1
         if el.get('clip-path') and url_id(el.get('clip-path')):
             self.stats['clip paths applied by cutting the geometry'] += 1
+        if self.viewport and not self.inside_viewport(el, tag, st, M):
+            x0, y0, x1, y1 = self.viewport
+            st = dict(st, _clips=list(st.get('_clips', [])) + [ring_region([[(x0, y0), (x1, y0), (x1, y1),
+                                                                               (x0, y1)]])],
+                      _viewport=not st.get('_clips'))
         if st.get('_clips') and tag in ('rect', 'circle', 'ellipse', 'line', 'polyline', 'polygon', 'path'):
             r = self.emit_clipped(el, tag, st, M)
             if r is not False:
