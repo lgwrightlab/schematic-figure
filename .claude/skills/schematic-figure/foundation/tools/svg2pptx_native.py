@@ -51,8 +51,9 @@ SCRIPT_AUTO = 0.66          # PowerPoint draws a run with a baseline shift at th
 
 INHERITED = ('fill', 'fill-opacity', 'stroke', 'stroke-opacity', 'stroke-width', 'stroke-linecap', 'stroke-linejoin',
              'stroke-dasharray', 'stroke-miterlimit', 'fill-rule', 'font-family', 'font-size', 'font-weight',
-             'font-style', 'text-anchor', 'paint-order', 'letter-spacing', 'marker-start', 'marker-end',
+             'font-style', 'text-anchor', 'paint-order', 'letter-spacing', 'marker-start', 'marker-mid', 'marker-end',
              'text-decoration')
+MARKED = ('path', 'line', 'polyline', 'polygon')     # the elements that draw markers (as browsers do)
 SKIP_TAGS = {'defs', 'clipPath', 'mask', 'marker', 'symbol', 'pattern', 'style', 'title', 'desc', 'metadata',
              'linearGradient', 'radialGradient', 'filter', 'script'}
 
@@ -162,6 +163,16 @@ def parse_color(v):
     return (c, 1.0) if c else None
 
 
+def style_prop(el, name):
+    """The value of the property name in the style attribute of el, or None."""
+    for part in (el.get('style') or '').split(';'):
+        if ':' in part:
+            k, v = part.split(':', 1)
+            if k.strip() == name:
+                return v.strip()
+    return None
+
+
 def url_id(v):
     m = re.match(r'\s*url\(\s*[\'"]?#([^)\'"]+)[\'"]?\s*\)', v or '')
     return m.group(1) if m else None
@@ -230,9 +241,11 @@ def first_family(v):
 _NUM = re.compile(r'[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?')
 
 
-def parse_path(d):
+def parse_path(d, arc_joins=None):
     """Return subpaths as a list of segments in absolute user coordinates.
-    A segment is ('M', (x, y)), ('L', (x, y)), ('C', (x1, y1), (x2, y2), (x, y)) or ('Z',)."""
+    A segment is ('M', (x, y)), ('L', (x, y)), ('C', (x1, y1), (x2, y2), (x, y)) or ('Z',).
+    arc_joins, a set, receives the index of every segment that ends inside an arc command (an arc is cut into several
+    cubics, and the points between them are not vertices of the path: no marker is drawn there)."""
     segs = []
     i, n = 0, len(d)
     cx = cy = sx = sy = 0.0
@@ -353,7 +366,10 @@ def parse_path(d):
             if rel:
                 x += cx
                 y += cy
-            segs.extend(arc_to_cubics((cx, cy), rx, ry, rot, fa, fs, (x, y)))
+            pieces = arc_to_cubics((cx, cy), rx, ry, rot, fa, fs, (x, y))
+            if arc_joins is not None:
+                arc_joins.update(range(len(segs), len(segs) + len(pieces) - 1))
+            segs.extend(pieces)
             cx, cy = x, y
             last_c = last_q = None
         else:
@@ -612,6 +628,117 @@ def mat_inv(m):
     return (a, b, c, d, -(a * m[4] + c * m[5]), -(b * m[4] + d * m[5]))
 
 
+def viewbox_matrix(vb, w, h, par=None):
+    """The matrix that maps the viewBox vb (a string) onto a w x h viewport, with preserveAspectRatio par as in SVG.
+    The identity when there is no viewBox, None when the viewBox has no area (the content is then not drawn)."""
+    vals = [float(v) for v in _NUM.findall(vb or '')]
+    if len(vals) != 4:
+        return (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    vx, vy, vw, vh = vals
+    if vw <= 0 or vh <= 0:
+        return None
+    sx, sy = w / vw, h / vh
+    words = (par or '').split()
+    if words and words[0] == 'defer':
+        words = words[1:]
+    align = words[0] if words else 'xMidYMid'
+    if align == 'none':
+        return (sx, 0.0, 0.0, sy, -vx * sx, -vy * sy)
+    s = max(sx, sy) if 'slice' in words[1:] else min(sx, sy)
+    tx, ty = -vx * s, -vy * s
+    fx = 0.5 if 'xMid' in align else 1.0 if 'xMax' in align else 0.0
+    fy = 0.5 if 'YMid' in align else 1.0 if 'YMax' in align else 0.0
+    return (s, 0.0, 0.0, s, tx + fx * (w - vw * s), ty + fy * (h - vh * s))
+
+
+def parse_angle(v):
+    """An SVG angle (deg, rad, grad, turn; a bare number is degrees) in radians. None when it is not an angle."""
+    m = re.match(r'^\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\s*(deg|rad|grad|turn)?\s*$', v or '')
+    if not m:
+        return None
+    x = float(m.group(1))
+    return {'rad': x, 'grad': x * math.pi / 200, 'turn': x * 2 * math.pi}.get(m.group(2), math.radians(x))
+
+
+def _dir(*vs):
+    """The first of the vectors vs that has a length, or None."""
+    for v in vs:
+        if abs(v[0]) + abs(v[1]) > 1e-9:
+            return v
+    return None
+
+
+def marker_vertices(segs, arc_joins=()):
+    """The vertices of a path as [point, incoming direction, outgoing direction], in the order of the path. A direction
+    is a vector or None (the start of an open subpath has no incoming one). A curve's direction is its tangent: the
+    first control point that differs from the end point. A zero-length segment takes the direction of the segment
+    before it in its subpath. A closed subpath joins its closing segment to its first segment, at both ends."""
+    verts, subs = [], []
+    cur = start = None
+    prev = None              # direction of the last segment with a length, in this subpath
+    cont = False             # the last segment ended inside an arc
+    for i, s in enumerate(segs):
+        if s[0] == 'M':
+            if verts and subs and subs[-1][1] is None:
+                subs[-1][1] = len(verts) - 1
+            verts.append([s[1], None, None])
+            cur = start = s[1]
+            prev, cont = None, False
+            subs.append([len(verts) - 1, None, False])
+            continue
+        if cur is None:
+            continue
+        if s[0] == 'Z':
+            p1 = start
+            d0 = d1 = _dir((p1[0] - cur[0], p1[1] - cur[1]))
+        elif s[0] == 'L':
+            p1 = s[1]
+            d0 = d1 = _dir((p1[0] - cur[0], p1[1] - cur[1]))
+        else:
+            c1, c2, p1 = s[1], s[2], s[3]
+            d0 = _dir((c1[0] - cur[0], c1[1] - cur[1]), (c2[0] - cur[0], c2[1] - cur[1]),
+                      (p1[0] - cur[0], p1[1] - cur[1]))
+            d1 = _dir((p1[0] - c2[0], p1[1] - c2[1]), (p1[0] - c1[0], p1[1] - c1[1]),
+                      (p1[0] - cur[0], p1[1] - cur[1]))
+        d0, d1 = d0 or prev, d1 or prev
+        if not cont and verts[-1][2] is None:
+            verts[-1][2] = d0
+        if d1 is not None:
+            prev = d1
+        cont = i in arc_joins
+        if not cont:
+            verts.append([p1, d1, None])
+        cur = p1
+        if s[0] == 'Z':
+            subs[-1][1], subs[-1][2] = len(verts) - 1, True
+            subs.append([len(verts) - 1, None, False])
+            start = p1
+    if subs and subs[-1][1] is None:
+        subs[-1][1] = len(verts) - 1
+    for a, b, closed in subs:
+        if closed and a != b:
+            if verts[a][1] is None:
+                verts[a][1] = verts[b][1]
+            verts[b][2] = verts[b][2] or verts[a][2]
+    return verts
+
+
+def vertex_angle(din, dout):
+    """The angle (radians) of a marker with orient="auto": the bisector of the directions in and out of the vertex."""
+    if din is None and dout is None:
+        return 0.0
+    if din is None or dout is None:
+        d = din or dout
+        return math.atan2(d[1], d[0])
+    a, b = math.atan2(din[1], din[0]), math.atan2(dout[1], dout[0])
+    return a + ((b - a + math.pi) % (2 * math.pi) - math.pi) / 2
+
+
+def rename(xml, name):
+    """Give the first object in xml (the outermost one) the name name."""
+    return re.sub(r'name=("[^"]*"|\'[^\']*\')', lambda m: 'name=' + quoteattr(name), xml, count=1)
+
+
 # ---- the converter ---------------------------------------------------------------------------------------------
 class Converter:
     def __init__(self, root, slide_part, slide_w, slide_h):
@@ -625,6 +752,8 @@ class Converter:
         self.stats = Counter()
         self.warn = Counter()
         self.approx = Counter()
+        self.base_style = {'fill': '#000000', '_opacity': 1.0, 'font-family': 'Arial', 'font-size': '12'}
+        self._in_marker = set()
         vb = root.get('viewBox')
         if vb:
             vx, vy, vw, vh = [float(v) for v in re.split(r'[\s,]+', vb.strip())]
@@ -665,6 +794,13 @@ class Converter:
                     k = k.strip()
                     if k in INHERITED:
                         st[k] = v.strip()
+                    elif k == 'marker':
+                        st['marker-start'] = st['marker-mid'] = st['marker-end'] = v.strip()
+        for k in ('fill', 'stroke'):
+            if st.get(k) in ('context-fill', 'context-stroke'):
+                # the paint of the element that uses the marker; outside a marker it is none
+                ctx = st.get('_ctx')
+                st[k] = ctx[0 if st[k] == 'context-fill' else 1] if ctx else 'none'
         st['_opacity'] = parent.get('_opacity', 1.0) * num(el.get('opacity'), 1.0)
         for a in ('filter', 'clip-path', 'mask'):
             v = el.get(a)
@@ -938,7 +1074,6 @@ class Converter:
         ubox = ubox_ref or (ub[0], ub[1], ub[2] - ub[0], ub[3] - ub[1])
         geo = dict(x=x0, y=y0, w=x1 - x0, h=y1 - y0, rot=0.0, ubox=ubox, M=M)
         name = self.name_of(el, local(el.tag))
-        ends = self.marker_ends(el, st)
         eff = self.effect_xml(st, scale)
         simple_line = (len(tsegs) == 2 and tsegs[0][0] == 'M' and tsegs[1][0] == 'L')
         if simple_line:
@@ -947,7 +1082,7 @@ class Converter:
             flip = (' flipH="1"' if ex_ < sx_ else '') + (' flipV="1"' if ey_ < sy_ else '')
             xml = (head + '<p:spPr><a:xfrm%s><a:off x="%d" y="%d"/><a:ext cx="%d" cy="%d"/></a:xfrm><a:prstGeom prst="line"><a:avLst/></a:prstGeom>%s%s</p:spPr></p:cxnSp>'
                    % (flip, round(x0), round(y0), round(x1 - x0), round(y1 - y0),
-                      self.line_xml(st, scale, geo, ends), eff))
+                      self.line_xml(st, scale, geo), eff))
             self.stats['shapes'] += 1
             return xml, (x0, y0, x1, y1)
         W, H = max(1.0, x1 - x0), max(1.0, y1 - y0)
@@ -970,20 +1105,109 @@ class Converter:
                '<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l="0" t="0" r="r" b="b"/>'
                '<a:pathLst><a:path w="%d" h="%d">%s</a:path></a:pathLst></a:custGeom>%s%s%s</p:spPr></p:sp>'
                % (round(x0), round(y0), round(W), round(H), round(W), round(H), ''.join(parts), fill,
-                  self.line_xml(st, scale, geo, ends), eff))
+                  self.line_xml(st, scale, geo), eff))
         if st.get('fill-rule') == 'evenodd':
             self.approx['fill-rule evenodd: PowerPoint decides holes'] += 1
         self.stats['shapes'] += 1
         return xml, (x0, y0, x1, y1)
 
-    def marker_ends(self, el, st):
-        out = ''
-        for key, tag in (('marker-start', 'headEnd'), ('marker-end', 'tailEnd')):
-            v = st.get(key)
-            if v and v != 'none':
-                self.approx['marker -> triangle line end'] += 1
-                out += '<a:%s type="triangle" w="med" len="med"/>' % tag
-        return out
+    # -- markers. PowerPoint's own line ends (headEnd, tailEnd) come in a few fixed shapes, sized in steps of the line
+    # width and placed by their own rules, so they match an SVG marker only by chance: the marker's geometry is drawn.
+    def with_markers(self, el, tag, st, M, item):
+        """Draw the markers of a path, line, polyline or polygon. Returns item, or a group of item and its markers."""
+        if tag not in MARKED:
+            return item
+        keys = [k for k in ('marker-start', 'marker-mid', 'marker-end') if st.get(k) and st.get(k) != 'none']
+        if not keys:
+            return item
+        joins = set()
+        try:
+            if tag == 'path':
+                segs = parse_path(el.get('d', ''), joins)
+            else:
+                segs = self.shape_segs(el, tag)
+        except ValueError:
+            return item
+        verts = marker_vertices(segs, joins)
+        if not verts:
+            return item
+        drawn = []
+        for key in keys:
+            mid = url_id(st[key])
+            mk = self.defs.get(mid) if mid else None
+            if mk is None or local(mk.tag) != 'marker':
+                self.warn['marker: unknown id'] += 1
+                continue
+            if key == 'marker-start':
+                at = verts[:1]
+            elif key == 'marker-end':
+                at = verts[-1:]
+            else:
+                at = verts[1:-1]
+            for v in at:
+                drawn.extend(self.draw_marker(mk, st, M, v, key, v is verts[0]))
+        if not drawn:
+            return item
+        if item is None:
+            return drawn[0] if len(drawn) == 1 else self.wrap_group(drawn, self.name_of(el, 'Arrow'))
+        return self.wrap_group([item] + drawn, self.name_of(el, 'Arrow'))
+
+    def draw_marker(self, mk, st, M, vert, key, is_start):
+        """One instance of the marker mk at the vertex vert of an element with style st and matrix M."""
+        if id(mk) in self._in_marker:
+            self.warn['marker: drawn inside itself, skipped'] += 1
+            return []
+        pt, din, dout = vert
+        orient = (mk.get('orient') or '0').strip()
+        if orient in ('auto', 'auto-start-reverse'):
+            ang = vertex_angle(din, dout)
+            if orient == 'auto-start-reverse' and is_start:
+                ang += math.pi
+        else:
+            ang = parse_angle(orient) or 0.0
+        k = 1.0 if mk.get('markerUnits') == 'userSpaceOnUse' else num(st.get('stroke-width'), 1.0)
+        mw, mh = num(mk.get('markerWidth'), 3.0), num(mk.get('markerHeight'), 3.0)
+        vbm = viewbox_matrix(mk.get('viewBox'), mw, mh, mk.get('preserveAspectRatio'))
+        if mw <= 0 or mh <= 0 or k <= 0 or vbm is None:
+            return []                   # SVG draws nothing for these
+        vb = [float(v) for v in _NUM.findall(mk.get('viewBox') or '')]
+        vx, vy, vw, vh = vb if len(vb) == 4 else (0.0, 0.0, mw, mh)
+        ref = []
+        for v, lo, size in ((mk.get('refX'), vx, vw), (mk.get('refY'), vy, vh)):
+            words = {'left': 0.0, 'top': 0.0, 'center': 0.5, 'right': 1.0, 'bottom': 1.0}
+            ref.append(lo + words[v.strip()] * size if v and v.strip() in words else num(v, 0.0))
+        rx, ry = mat_apply(vbm, ref[0], ref[1])
+        c, s = math.cos(ang), math.sin(ang)
+        # vertex <- rotation <- marker units <- reference point moved to the origin; then the viewBox inside the viewport
+        Mv = mat_mul(mat_mul(mat_mul(M, (c, s, -s, c, pt[0], pt[1])), (k, 0.0, 0.0, k, 0.0, 0.0)),
+                     (1.0, 0.0, 0.0, 1.0, -rx, -ry))
+        sm = dict(self.base_style)
+        sm['_ctx'] = (st.get('fill', '#000000'), st.get('stroke', 'none'))
+        for a in reversed(list(mk.iterancestors())):
+            sm = self.style_of(a, sm)
+        sm = self.style_of(mk, sm)
+        sm['_opacity'] = st['_opacity']
+        for a in ('_filter', '_mask', '_clips'):
+            if st.get(a):
+                sm[a] = st[a]
+        sm.pop('_clip-path', None)
+        overflow = mk.get('overflow') or style_prop(mk, 'overflow') or 'hidden'
+        if overflow not in ('visible', 'auto'):
+            # the marker is cut at its viewport, as in SVG
+            box = [mat_apply(Mv, x, y) for x, y in ((0, 0), (mw, 0), (mw, mh), (0, mh))]
+            sm['_clips'] = list(sm.get('_clips', [])) + [box]
+        self._in_marker.add(id(mk))
+        try:
+            items = self.walk(mk, mat_mul(Mv, vbm), sm, MAX_GROUP_DEPTH)
+        finally:
+            self._in_marker.discard(id(mk))
+        if not items:
+            return []
+        self.stats['markers drawn'] += 1
+        name = {'marker-start': 'Marker start', 'marker-end': 'Marker end'}.get(key, 'Marker mid')
+        if len(items) == 1:
+            return [(rename(items[0][0], name), items[0][1])]
+        return [self.wrap_group(items, name)]
 
     def emit_image(self, el, st, M):
         href = el.get('{%s}href' % XLINK) or el.get('href') or ''
@@ -1243,7 +1467,7 @@ class Converter:
                 elif tag == 'use':
                     out.extend(self.emit_use(ch, st, Mc, depth))
                 else:
-                    r = self.emit_leaf(ch, tag, st, Mc)
+                    r = self.with_markers(ch, tag, st, Mc, self.emit_leaf(ch, tag, st, Mc))
                     if r:
                         out.append(r)
             except Exception as e:      # never fail on one bad element
@@ -1475,8 +1699,7 @@ class Converter:
         return None
 
     def convert(self):
-        st0 = {'fill': '#000000', '_opacity': 1.0, 'font-family': 'Arial', 'font-size': '12'}
-        return self.walk(self.root, self.m0, st0, 0)
+        return self.walk(self.root, self.m0, dict(self.base_style), 0)
 
 
 def ln_size(ln, run):
