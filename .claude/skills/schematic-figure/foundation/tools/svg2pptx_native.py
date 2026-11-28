@@ -11,12 +11,15 @@ python tools/svg2pptx.py --native out.pptx fig.svg fig.png [fig2.svg fig2.png ..
 
 The figure is fitted inside the 16:9 slide (338.7 x 190.5 mm), centred and never stretched. A 16:9 figure fills it.
 One SVG user unit is one point, as the engine draws. The converter reads the SVG elements that the engine writes:
-g, rect, circle, ellipse, line, polyline, polygon, path, text, tspan, textPath, image and the defs for gradients,
-filters, patterns and clip paths. An unknown element is skipped and counted. It never fails the conversion.
+g, rect, circle, ellipse, line, polyline, polygon, path, text, tspan, textPath, image, use, symbol, nested svg,
+switch, markers, a <style> sheet with simple selectors, and the defs for gradients, filters, patterns and clip paths.
+Clip paths are applied by cutting the geometry; markers are drawn from their own geometry. An unknown element is
+skipped and counted. It never fails the conversion.
 
-What PowerPoint cannot hold is dropped or approximated, and the script prints a count for each kind:
-  clip paths, masks, glow filters, patterns (solid fallback), tspan dx shifts, text halos (paint-order stroke),
-  text on a curved path (straight text along the chord), group opacity (pushed down to each child).
+What PowerPoint cannot hold is dropped or approximated, and the script prints a count for each kind: warn lists
+what is visibly lost (masks, glow and other filters, clips on text, CSS rules it cannot match, blend modes, ...),
+approx what is drawn close but not exact (patterns as a solid colour, group opacity pushed down to each child,
+elliptical radial gradients, text on a curved path as straight text along the chord, ...).
 """
 import base64
 import copy
@@ -49,10 +52,16 @@ SINGLE_LINE = 1.2            # PowerPoint's single line pitch, in font sizes
 TEXT_NUDGE_EMU = 4400        # small text sat about 0.35 pt too high in PowerPoint, measured on the demos
 SCRIPT_AUTO = 0.66          # PowerPoint draws a run with a baseline shift at this fraction of its sz (to measure)
 
+BOLD = ('bold', 'bolder', '600', '700', '800', '900')
+# properties that are not inherited but are read from the element's attributes: a style attribute or a <style> rule
+# that sets them is copied onto the attribute first (see apply_css)
+NOT_INHERITED = ('opacity', 'display', 'visibility', 'clip-path', 'mask', 'filter', 'vector-effect',
+                 'mix-blend-mode', 'stop-color', 'stop-opacity', 'overflow', 'image-rendering')
 INHERITED = ('fill', 'fill-opacity', 'stroke', 'stroke-opacity', 'stroke-width', 'stroke-linecap', 'stroke-linejoin',
              'stroke-dasharray', 'stroke-miterlimit', 'fill-rule', 'font-family', 'font-size', 'font-weight',
              'font-style', 'text-anchor', 'paint-order', 'letter-spacing', 'marker-start', 'marker-mid', 'marker-end',
-             'text-decoration', 'dominant-baseline', 'font-variant', 'color')
+             'text-decoration', 'dominant-baseline', 'font-variant', 'color', 'clip-rule', 'writing-mode',
+             'stroke-dashoffset')
 SCHEMES = ('bg1', 'tx1', 'bg2', 'tx2', 'accent1', 'accent2', 'accent3', 'accent4', 'accent5', 'accent6', 'hlink',
            'folHlink', 'dk1', 'lt1', 'dk2', 'lt2')
 MARKED = ('path', 'line', 'polyline', 'polygon')     # the elements that draw markers (as browsers do)
@@ -175,6 +184,147 @@ def style_prop(el, name):
             if k.strip() == name:
                 return v.strip()
     return None
+
+
+def apply_css(root, warn):
+    """Apply the <style> sheets of the SVG and the style attributes to the elements, in place. Rules with simple
+    selectors (tag, *, :root, .class, #id and their compounds, in comma lists) set their properties as attributes, in
+    order of specificity, so they beat presentation attributes as in CSS; inline style still wins (style_of reads it
+    last), and its non-inherited properties are copied onto the attributes too. The font shorthand is expanded.
+    Custom properties (--name) are inherited and var() is replaced by their value. Vendor properties (-webkit-...) do
+    not change an SVG drawing and are ignored. Any other rule, and a var() with no value, is counted in warn."""
+    rules = []
+    for sheet in root.iter('{%s}style' % SVGNS):
+        css = re.sub(r'/\*.*?\*/', '', sheet.text or '', flags=re.S)
+        css = re.sub(r'@[^{;]*;', '', css)
+        while True:
+            m = re.search(r'@[^{]*\{', css)
+            if not m:
+                break
+            depth, i = 1, m.end()
+            while i < len(css) and depth:
+                depth += {'{': 1, '}': -1}.get(css[i], 0)
+                i += 1
+            if not css[m.start():].startswith('@font-face'):
+                warn['CSS @-rule dropped (%s)' % m.group(0).split()[0]] += 1
+            css = css[:m.start()] + css[i:]
+        for sels, body in re.findall(r'([^{}]+)\{([^{}]*)\}', css):
+            decl = declarations(body)
+            for sel in sels.split(','):
+                sel = sel.strip()
+                if sel == ':root':
+                    rules.append(((0, 1, 0), len(rules), ':root', [], [], decl))
+                    continue
+                m = re.match(r'^([a-zA-Z][\w-]*|\*)?((?:[.#][\w-]+)*)$', sel)
+                if not sel or not m:
+                    warn['CSS rule with an unsupported selector dropped'] += 1
+                    continue
+                ids = re.findall(r'#([\w-]+)', m.group(2))
+                classes = re.findall(r'\.([\w-]+)', m.group(2))
+                tag = m.group(1) if m.group(1) not in (None, '*') else None
+                rules.append(((len(ids), len(classes), 1 if tag else 0), len(rules), tag, ids, classes, decl))
+    rules.sort(key=lambda r: (r[0], r[1]))
+    custom = {}
+
+    def put(el, k, v, inline):
+        if k.startswith('--'):
+            custom.setdefault(el, {})[k] = v
+        elif k == 'font':
+            parts = parse_font(v)
+            if parts is None:
+                warn['CSS font shorthand not understood'] += 1
+            for kk, vv in (parts or {}).items():
+                el.set(kk, vv)
+        elif k.startswith('-') or not re.match(r'^[A-Za-z_][\w.-]*$', k):
+            return
+        elif not inline or k in NOT_INHERITED:
+            el.set(k, v)
+
+    for el in root.iter():
+        if not isinstance(el.tag, str):
+            continue
+        if rules:
+            cls = set((el.get('class') or '').split())
+            for _, _, tag, ids, classes, decl in rules:
+                if tag == ':root':
+                    if el is not root:
+                        continue
+                elif not ((tag is None or local(el.tag) == tag) and all(el.get('id') == i for i in ids)
+                          and all(c in cls for c in classes)):
+                    continue
+                for k, v in decl:
+                    put(el, k, v, False)
+        for k, v in declarations(el.get('style') or ''):
+            put(el, k, v, True)
+    # var(): replace with the custom property inherited from the element or its ancestors
+    stack = [(root, {})]
+    while stack:
+        el, env = stack.pop()
+        if el in custom:
+            env = dict(env, **custom[el])
+        for k, v in list(el.attrib.items()):
+            if 'var(' not in v:
+                continue
+            if k == 'style':
+                kept = []
+                for kk, vv in declarations(v):
+                    r = resolve_var(vv, env)
+                    if r is None:
+                        warn['CSS var() with no value dropped (%s)' % kk] += 1
+                    else:
+                        kept.append('%s: %s' % (kk, r))
+                el.set('style', '; '.join(kept))
+                continue
+            r = resolve_var(v, env)
+            if r is None:
+                warn['CSS var() with no value dropped (%s)' % k] += 1
+                del el.attrib[k]
+            else:
+                el.set(k, r)
+        stack.extend((c, env) for c in el if isinstance(c.tag, str))
+
+
+def declarations(body):
+    """The (property, value) pairs of a CSS declaration block, !important ignored."""
+    out = []
+    for part in body.split(';'):
+        if ':' in part:
+            k, v = part.split(':', 1)
+            if k.strip():
+                out.append((k.strip(), v.replace('!important', '').strip()))
+    return out
+
+
+def resolve_var(v, env):
+    """v with every var(--name[, fallback]) replaced from env, or None when one has neither a value nor a fallback."""
+    for _ in range(16):
+        m = re.search(r'var\(\s*(--[\w-]+)\s*(?:,\s*([^()]*))?\)', v)
+        if not m:
+            return v
+        val = env.get(m.group(1), m.group(2))
+        if val is None:
+            return None
+        v = v[:m.start()] + val.strip() + v[m.end():]
+    return None
+
+
+def parse_font(v):
+    """The longhand properties of a CSS font shorthand, or None when it is not one this reads."""
+    m = re.match(r'^\s*((?:(?:normal|italic|oblique|small-caps|bold|bolder|lighter|[1-9]00)\s+)*)'
+                 r'([\d.]+(?:px|pt|mm|cm|in)?)(?:\s*/\s*\S+)?\s+(\S.*)$', v)
+    if not m:
+        return None
+    words = m.group(1).split()
+    out = {'font-size': m.group(2), 'font-family': m.group(3).strip(), 'font-style': 'normal',
+           'font-weight': 'normal'}
+    for w in words:
+        if w in ('italic', 'oblique'):
+            out['font-style'] = w
+        elif w == 'small-caps':
+            out['font-variant'] = w
+        elif w != 'normal':
+            out['font-weight'] = w
+    return out
 
 
 def url_id(v):
@@ -991,6 +1141,7 @@ class Converter:
         self.stats = Counter()
         self.warn = Counter()
         self.approx = Counter()
+        apply_css(root, self.warn)
         self.base_style = {'fill': '#000000', '_opacity': 1.0, 'font-family': 'Arial', 'font-size': '12'}
         self._in_marker = set()
         vb = root.get('viewBox')
@@ -1056,6 +1207,9 @@ class Converter:
                 ctx = st.get('_ctx')
                 st[k] = ctx[0 if st[k] == 'context-fill' else 1] if ctx else 'none'
         st['_opacity'] = parent.get('_opacity', 1.0) * num(el.get('opacity'), 1.0)
+        st['_nss'] = el.get('vector-effect') == 'non-scaling-stroke'
+        if el.get('mix-blend-mode') not in (None, 'normal'):
+            self.warn['mix-blend-mode %s dropped' % el.get('mix-blend-mode')] += 1
         for a in ('filter', 'clip-path', 'mask'):
             v = el.get(a)
             if v and v != 'none':
@@ -1301,6 +1455,8 @@ class Converter:
         return '<a:solidFill>%s</a:solidFill>' % self.solid_xml(c[0], c[1] * am)
 
     def line_xml(self, st, scale, geo, ends=''):
+        if st.get('_nss'):
+            scale = self.k          # vector-effect non-scaling-stroke: the width is in the figure's own units
         v = st.get('stroke', 'none')
         sw = num(st.get('stroke-width'), 1.0) * scale
         gid = url_id(v)
@@ -1317,6 +1473,8 @@ class Converter:
         jx = {'round': '<a:round/>', 'bevel': '<a:bevel/>'}.get(join, '<a:miter lim="%d"/>' % round(num(st.get('stroke-miterlimit'), 4.0) * 100000))
         dash = ''
         da = st.get('stroke-dasharray')
+        if da and da != 'none' and abs(num(st.get('stroke-dashoffset'), 0.0)) > 1e-9:
+            self.approx['stroke-dashoffset ignored (dashes start at the line start)'] += 1
         if da and da != 'none':
             vals = [float(x) for x in _NUM.findall(da)]
             if vals and sum(vals) > 0:
@@ -1333,6 +1491,7 @@ class Converter:
                         g_ = max(1000, d_ + g_ - 100000)
                         d_ = 100000
                         cap = 'flat'
+                        self.approx['dash shorter than the line width: one width long, flat ends'] += 1
                     ds.append('<a:ds d="%d" sp="%d"/>' % (max(1, round(d_)), max(1, round(g_))))
                 dash = '<a:custDash>%s</a:custDash>' % ''.join(ds)
         return '<a:ln w="%d" cap="%s">%s%s%s%s</a:ln>' % (max(1, round(sw)), cap, fill, dash, jx, ends)
@@ -1354,6 +1513,9 @@ class Converter:
             col = parse_color(ds.get('flood-color', '#000000')) or ('000000', 1.0)
             op = num(ds.get('flood-opacity'), 1.0) * col[1] * st['_opacity']
             self.stats['drop shadows -> outer shadow'] += 1
+            rest = [k for k in kids if k != 'feDropShadow']
+            if rest:
+                self.warn['filter primitive dropped (%s)' % '+'.join(rest)] += 1
             return ('<a:effectLst><a:outerShdw blurRad="%d" dist="%d" dir="%d" algn="ctr" rotWithShape="0">%s</a:outerShdw></a:effectLst>'
                     % (round(sd * 2), round(math.hypot(dx, dy)), round((math.degrees(math.atan2(dy, dx)) % 360) * 60000),
                        self.solid_xml(col[0], op)))
@@ -1374,6 +1536,15 @@ class Converter:
             return sid, '<p:cxnSp><p:nvCxnSpPr><p:cNvPr id="%d" name=%s/><p:cNvCxnSpPr/><p:nvPr/></p:nvCxnSpPr>' % (sid, quoteattr(name))
         return sid, '<p:sp><p:nvSpPr><p:cNvPr id="%d" name=%s/><p:cNvSpPr%s/><p:nvPr/></p:nvSpPr>' % (sid, quoteattr(name), ' txBox="1"' if txbox else '')
 
+    def stroke_scale(self, st, M):
+        """Count a stroke under a non-uniform scale: PowerPoint has one width per line, SVG's varies with the
+        direction."""
+        if st.get('_nss') or st.get('stroke', 'none') == 'none' or num(st.get('stroke-width'), 1.0) <= 0:
+            return
+        sx, sy = math.hypot(M[0], M[1]), math.hypot(M[2], M[3])
+        if abs(sx - sy) > 0.02 * max(sx, sy):
+            self.approx['stroke under a non-uniform scale: one width used'] += 1
+
     def emit_box_shape(self, el, st, M, ubox, prst, adj=None, name=''):
         """Rect, round rect or ellipse as a preset shape. ubox = (x, y, w, h) in user units."""
         x, y, w, h = ubox
@@ -1384,6 +1555,7 @@ class Converter:
         W, H = w * sx, h * sy
         geo = dict(x=cx_ - W / 2, y=cy_ - H / 2, w=W, h=H, rot=rot, ubox=ubox, M=M)
         scale = math.sqrt(abs(M[0] * M[3] - M[1] * M[2]))
+        self.stroke_scale(st, M)
         sid, head = self.shape_header(el, name or self.name_of(el, prst))
         rot_attr = ' rot="%d"' % round((math.degrees(rot) % 360) * 60000) if abs(rot) > 1e-9 else ''
         av = '<a:avLst/>' if adj is None else '<a:avLst><a:gd name="adj" fmla="val %d"/></a:avLst>' % adj
@@ -1402,6 +1574,7 @@ class Converter:
         if not segs:
             return None
         scale = math.sqrt(abs(M[0] * M[3] - M[1] * M[2]))
+        self.stroke_scale(st, M)
         # transform segments to slide EMU
         tsegs = []
         for s in segs:
@@ -1650,7 +1823,7 @@ class Converter:
         if props.get('font-size'):
             rs['size'] = num(props['font-size'], rs['size'])
         if props.get('font-weight'):
-            rs['bold'] = props['font-weight'] in ('bold', '700', '800', '900', 'bolder')
+            rs['bold'] = props['font-weight'] in BOLD
         if props.get('font-style'):
             rs['italic'] = props['font-style'] in ('italic', 'oblique')
         if props.get('font-family'):
@@ -1700,7 +1873,7 @@ class Converter:
             state['line'] = ln
             return ln
 
-        base_rs = {'size': size0, 'bold': st.get('font-weight', 'normal') in ('bold', '700', '800', '900', 'bolder'),
+        base_rs = {'size': size0, 'bold': st.get('font-weight', 'normal') in BOLD,
                    'italic': st.get('font-style') in ('italic', 'oblique'), 'fill': st.get('fill', '#000000'),
                    'underline': 'underline' in st.get('text-decoration', ''),
                    'strike': 'line-through' in st.get('text-decoration', ''),
@@ -2039,6 +2212,16 @@ class Converter:
                     out.extend(self.emit_use(ch, st, Mc, depth))
                 elif tag == 'svg':
                     out.extend(self.emit_viewport(ch, st, Mc, depth))
+                elif tag == 'switch':
+                    # the first child with no condition is drawn (draw.io puts a foreignObject with
+                    # requiredFeatures first and the SVG text after it)
+                    pick = next((k for k in ch if isinstance(k.tag, str) and not any(
+                        k.get(a) for a in ('requiredFeatures', 'requiredExtensions', 'systemLanguage'))), None)
+                    if pick is not None:
+                        holder = etree.Element('{%s}g' % SVGNS)
+                        holder.append(copy.deepcopy(pick))
+                        holder[0].tail = None
+                        out.extend(self.walk(holder, Mc, st, depth))
                 else:
                     r = self.with_markers(ch, tag, st, Mc, self.emit_leaf(ch, tag, st, Mc))
                     if r:
@@ -2376,6 +2559,12 @@ class Converter:
     def emit_leaf(self, el, tag, st, M):
         if st.get('_mask'):
             self.warn['mask dropped'] += 1
+        if tag != 'text' and st.get('paint-order', '').startswith('stroke') and st.get('stroke', 'none') != 'none' \
+                and st.get('fill', '#000000') != 'none':
+            self.approx['paint-order stroke on a shape: stroke drawn over the fill'] += 1
+        if tag == 'text' and st.get('writing-mode', 'horizontal-tb') not in ('horizontal-tb', 'lr', 'lr-tb', 'rl',
+                                                                              'rl-tb'):
+            self.warn['vertical writing-mode drawn horizontally'] += 1
         if el.get('clip-path') and url_id(el.get('clip-path')):
             self.stats['clip paths applied by cutting the geometry'] += 1
         if st.get('_clips') and tag in ('rect', 'circle', 'ellipse', 'line', 'polyline', 'polygon', 'path'):
