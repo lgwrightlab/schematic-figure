@@ -1551,11 +1551,39 @@ class Converter:
             return None
         x, y, w, h = (num(el.get(a)) for a in ('x', 'y', 'width', 'height'))
         sx, sy, rot, shear_ok, flip = decompose(M)
-        if not shear_ok or flip:
+        if not shear_ok:
             self.warn['image: sheared or mirrored, dropped'] += 1
             return None
+        data = base64.b64decode(m.group(2))
+        src = ''
+        try:
+            from PIL import Image
+            im = Image.open(io.BytesIO(data))
+            iw, ih = im.size
+        except Exception:
+            im, iw, ih = None, 0, 0
+        par = (el.get('preserveAspectRatio') or 'xMidYMid meet').split()
+        if iw and ih and w > 0 and h > 0 and par and par[0] != 'none':
+            # the picture keeps its own shape inside x, y, w, h: letterboxed (meet) or cut to the box (slice)
+            vbm = viewbox_matrix('0 0 %d %d' % (iw, ih), w, h, ' '.join(par))
+            fx, fy, fw, fh = x + vbm[4], y + vbm[5], iw * vbm[0], ih * vbm[3]
+            if 'slice' in par[1:]:
+                src = '<a:srcRect l="%d" t="%d" r="%d" b="%d"/>' % tuple(round(v * 100000) for v in (
+                    (x - fx) / fw, (y - fy) / fh, (fx + fw - x - w) / fw, (fy + fh - y - h) / fh))
+            else:
+                x, y, w, h = fx, fy, fw, fh
+        rendering = el.get('image-rendering') or style_prop(el, 'image-rendering') or ''
+        if im is not None and rendering in ('pixelated', 'crisp-edges', 'optimizeSpeed') and 0 < max(iw, ih) < 1000:
+            # PowerPoint smooths a scaled picture; scale it up by whole pixels first so its cells stay sharp
+            k = int(math.ceil(1000.0 / max(iw, ih)))
+            buf = io.BytesIO()
+            im.resize((iw * k, ih * k), Image.NEAREST).save(buf, 'PNG')
+            data = buf.getvalue()
         cx_, cy_ = mat_apply(M, x + w / 2.0, y + h / 2.0)
         W, H = w * sx, h * sy
+        if flip:
+            # a mirror: PowerPoint flips the picture in its box, then turns it by rot
+            self.stats['pictures mirrored (flipV)'] += 1
         geom = '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>'
         if st.get('_clips'):
             how = self.box_clip(st, rot_corners(cx_ - W / 2, cy_ - H / 2, W, H, rot))
@@ -1570,6 +1598,8 @@ class Converter:
                 for r in how:
                     q = [(c * (px - cx_) - s_ * (py - cy_) + W / 2, s_ * (px - cx_) + c * (py - cy_) + H / 2)
                          for px, py in r]
+                    if flip:
+                        q = [(a, H - b) for a, b in q]
                     parts.append('<a:moveTo><a:pt x="%d" y="%d"/></a:moveTo>' % (round(q[0][0]), round(q[0][1]))
                                  + ''.join('<a:lnTo><a:pt x="%d" y="%d"/></a:lnTo>' % (round(a), round(b))
                                            for a, b in q[1:]) + '<a:close/>')
@@ -1577,14 +1607,14 @@ class Converter:
                         '<a:pathLst><a:path w="%d" h="%d">%s</a:path></a:pathLst></a:custGeom>'
                         % (max(1, round(W)), max(1, round(H)), ''.join(parts)))
                 self.stats['pictures cut to their clip'] += 1
-        data = base64.b64decode(m.group(2))
         _, rid = self.slide_part.get_or_add_image_part(io.BytesIO(data))
         sid = self.new_id()
         rot_attr = ' rot="%d"' % round((math.degrees(rot) % 360) * 60000) if abs(rot) > 1e-9 else ''
+        rot_attr += ' flipV="1"' if flip else ''
         xml = ('<p:pic><p:nvPicPr><p:cNvPr id="%d" name=%s/><p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr><p:nvPr/></p:nvPicPr>'
-               '<p:blipFill><a:blip r:embed="%s"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>'
+               '<p:blipFill><a:blip r:embed="%s"/>%s<a:stretch><a:fillRect/></a:stretch></p:blipFill>'
                '<p:spPr><a:xfrm%s><a:off x="%d" y="%d"/><a:ext cx="%d" cy="%d"/></a:xfrm>%s</p:spPr></p:pic>'
-               % (sid, quoteattr(self.name_of(el, 'image')), rid, rot_attr, round(cx_ - W / 2), round(cy_ - H / 2), round(W), round(H),
+               % (sid, quoteattr(self.name_of(el, 'image')), rid, src, rot_attr, round(cx_ - W / 2), round(cy_ - H / 2), round(W), round(H),
                   geom))
         self.stats['pictures'] += 1
         return xml, rot_bbox(cx_ - W / 2, cy_ - H / 2, W, H, rot)
@@ -1998,6 +2028,8 @@ class Converter:
                     out.extend(self.emit_group(ch, st, Mc, depth))
                 elif tag == 'use':
                     out.extend(self.emit_use(ch, st, Mc, depth))
+                elif tag == 'svg':
+                    out.extend(self.emit_viewport(ch, st, Mc, depth))
                 else:
                     r = self.with_markers(ch, tag, st, Mc, self.emit_leaf(ch, tag, st, Mc))
                     if r:
@@ -2260,12 +2292,48 @@ class Converter:
             self.warn['use: unknown target'] += 1
             return []
         M = mat_mul(M, (1, 0, 0, 1, num(el.get('x')), num(el.get('y'))))
+        if local(tgt.tag) in ('symbol', 'svg'):
+            # a symbol (or svg) is a new viewport: the use's width and height (else the target's own, else 100 %)
+            # with the target's viewBox and preserveAspectRatio
+            return self.emit_viewport(tgt, st, M, depth, el.get('width'), el.get('height'), self.name_of(el, None))
         holder = etree.Element('{%s}g' % SVGNS)
         # deepcopy, not tostring + fromstring: tostring of an inner element can also write the elements after it
         copy_of_target = copy.deepcopy(tgt)
         copy_of_target.tail = None
         holder.append(copy_of_target)
         return self.walk(holder, M, st, depth)
+
+    def emit_viewport(self, el, st, M, depth, width=None, height=None, name=None):
+        """The children of a symbol or a nested svg, drawn in its viewport (x, y, width, height, viewBox)."""
+        vb = [float(v) for v in _NUM.findall(el.get('viewBox') or '')]
+        w = width if width is not None else el.get('width')
+        h = height if height is not None else el.get('height')
+        vw = num(w, 1.0) * (self.vb[2] if str(w).strip().endswith('%') else 1.0) if w is not None else (
+            vb[2] if len(vb) == 4 else self.vb[2])
+        vh = num(h, 1.0) * (self.vb[3] if str(h).strip().endswith('%') else 1.0) if h is not None else (
+            vb[3] if len(vb) == 4 else self.vb[3])
+        if vw <= 0 or vh <= 0:
+            return []
+        vbm = viewbox_matrix(el.get('viewBox'), vw, vh, el.get('preserveAspectRatio'))
+        if vbm is None:
+            return []
+        if local(el.tag) == 'svg':
+            M = mat_mul(M, (1, 0, 0, 1, num(el.get('x')), num(el.get('y'))))
+        holder = etree.Element('{%s}g' % SVGNS)
+        g = copy.deepcopy(el)
+        g.tail = None
+        g.tag = '{%s}g' % SVGNS
+        for a in ('viewBox', 'preserveAspectRatio', 'x', 'y', 'width', 'height', 'transform'):
+            g.attrib.pop(a, None)
+        if name and not self.name_of(g, None):
+            g.set('data-name', name)
+        holder.append(g)
+        self.stats['symbols and nested svg drawn'] += 1
+        if (el.get('overflow') or style_prop(el, 'overflow') or 'hidden') not in ('visible', 'auto') and len(
+                [k for k in el.iter() if isinstance(k.tag, str)]) > 1:
+            box = [mat_apply(M, x, y) for x, y in ((0, 0), (vw, 0), (vw, vh), (0, vh))]
+            st = dict(st, _clips=list(st.get('_clips', [])) + [ring_region([box])])
+        return self.walk(holder, mat_mul(M, vbm), st, depth)
 
     def emit_group(self, el, st, M, depth):
         if el.get('clip-path') and url_id(el.get('clip-path')):
