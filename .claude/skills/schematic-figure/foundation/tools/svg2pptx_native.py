@@ -857,11 +857,34 @@ def _sweep_pairs(edges, other=None, pad=0.0):
         active.append((b, side, i))
 
 
+def snap_region(reg, g):
+    """reg with every point rounded to a grid of step g."""
+    if reg[0] == 'rings':
+        return ring_region([[(round(x / g) * g, round(y / g) * g) for x, y in r] for r in reg[1]], reg[2])
+    if reg[0] == 'not':
+        return ('not', snap_region(reg[1], g))
+    return (reg[0], [snap_region(r, g) for r in reg[1]])
+
+
 def boolean_rings(reg):
-    """The rings that bound the region reg, and whether every ring closed (False: do not trust the result)."""
+    """The rings that bound the region reg, and whether every ring closed (False: do not trust the result).
+    Edges closer than the side test's offset (two nearly coincident edges from different shapes) can leave a ring
+    open; then every point is snapped to a grid of a millionth, a hundred-thousandth, then a ten-thousandth of the
+    extent (0.07 pt on a full-slide figure, under a fifth of a pixel: edges that should coincide then do) and the
+    boolean runs again."""
     rings = region_rings(reg)
     if not rings:
         return [], True
+    out, ok = _boolean_rings(reg, rings)
+    for g in (1e-6, 1e-5, 1e-4):
+        if ok:
+            break
+        snapped = snap_region(reg, _extent(rings) * g)
+        out, ok = _boolean_rings(snapped, region_rings(snapped))
+    return out, ok
+
+
+def _boolean_rings(reg, rings):
     ext = _extent(rings)
     tol, delta = ext * 1e-9, ext * 1e-7
     grid, verts = {}, []
@@ -1044,6 +1067,95 @@ def rings_may_differ(rings, limit=40000):
                 if t is not None and u is not None:
                     return True
     return False
+
+
+def stroke_region(subs, hw, cap='butt', join='miter', miterlimit=4.0, tol=FLAT_TOL):
+    """The area a stroke of half-width hw covers along the polylines subs [(points, closed)], as one region: a
+    quadrilateral per segment, a join at each vertex (miter within the limit, else bevel; or round), a cap at each
+    open end (butt, square or round). The pieces are wound the same way, so the nonzero rule gives their union."""
+    rings = []
+
+    def add(r):
+        if len(r) >= 3:
+            rings.append(r if ring_area(r) > 0 else r[::-1])
+
+    def disc(c):
+        n = max(12, min(256, int(math.ceil(math.pi / math.acos(max(-1.0, 1 - tol / hw)))))) if hw > tol else 12
+        add([(c[0] + hw * math.cos(2 * math.pi * k / n), c[1] + hw * math.sin(2 * math.pi * k / n)) for k in range(n)])
+
+    for pts, closed in subs:
+        pts = [p for i, p in enumerate(pts) if i == 0 or p != pts[i - 1]]
+        if closed and len(pts) > 1 and pts[0] == pts[-1]:
+            pts = pts[:-1]
+        if len(pts) == 1:
+            if cap == 'round':
+                disc(pts[0])
+            elif cap == 'square':
+                x, y = pts[0]
+                add([(x - hw, y - hw), (x + hw, y - hw), (x + hw, y + hw), (x - hw, y + hw)])
+            continue
+        segs = list(zip(pts, pts[1:])) + ([(pts[-1], pts[0])] if closed else [])
+        dirs = []
+        for a, b in segs:
+            ln = math.hypot(b[0] - a[0], b[1] - a[1])
+            dirs.append(((b[0] - a[0]) / ln, (b[1] - a[1]) / ln))
+        n = len(segs)
+
+        def smooth(i):
+            # the vertex between segment i and i + 1 turns so little (a flattened curve) that both segments end on
+            # its miter line: they then share that edge exactly, and no join piece is needed
+            if not closed and i >= n - 1:
+                return None
+            d1, d2 = dirs[i], dirs[(i + 1) % n]
+            c = d1[0] * d2[0] + d1[1] * d2[1]
+            if c < math.cos(math.radians(20)):
+                return None
+            bx, by = -(d1[1] + d2[1]), d1[0] + d2[0]
+            k = hw / max(1e-12, (bx * -d1[1] + by * d1[0]))        # the miter: hw / cos(half the turn)
+            return bx * k, by * k
+        miters = [smooth(i) for i in range(n)]
+        for i, ((a, b), (dx, dy)) in enumerate(zip(segs, dirs)):
+            nx, ny = -dy * hw, dx * hw
+            ex0 = hw if (not closed and cap == 'square' and i == 0) else 0.0
+            ex1 = hw if (not closed and cap == 'square' and i == n - 1) else 0.0
+            a0 = (a[0] - dx * ex0, a[1] - dy * ex0)
+            b1 = (b[0] + dx * ex1, b[1] + dy * ex1)
+            ms = miters[i - 1] if (i > 0 or closed) else None
+            me = miters[i]
+            la, ra = ((a0[0] + ms[0], a0[1] + ms[1]), (a0[0] - ms[0], a0[1] - ms[1])) if ms else (
+                (a0[0] + nx, a0[1] + ny), (a0[0] - nx, a0[1] - ny))
+            lb, rb = ((b1[0] + me[0], b1[1] + me[1]), (b1[0] - me[0], b1[1] - me[1])) if me else (
+                (b1[0] + nx, b1[1] + ny), (b1[0] - nx, b1[1] - ny))
+            add([la, lb, rb, ra])
+        for i in range(n if closed else n - 1):
+            if miters[i]:
+                continue
+            d1, d2 = dirs[i], dirs[(i + 1) % n]
+            v = segs[i][1]
+            cr = d1[0] * d2[1] - d1[1] * d2[0]
+            if abs(cr) < 1e-12 and d1[0] * d2[0] + d1[1] * d2[1] > 0:
+                continue                    # straight on: the quads meet
+            if join == 'round':
+                disc(v)
+                continue
+            # the outer side of the turn
+            sgn = -1.0 if cr > 0 else 1.0
+            o1 = (-d1[1] * hw * sgn, d1[0] * hw * sgn)
+            o2 = (-d2[1] * hw * sgn, d2[0] * hw * sgn)
+            p1, p2 = (v[0] + o1[0], v[1] + o1[1]), (v[0] + o2[0], v[1] + o2[1])
+            cosang = max(-1.0, min(1.0, d1[0] * d2[0] + d1[1] * d2[1]))
+            half = math.acos(cosang) / 2.0          # half the turn; the miter ratio is 1 / cos(half)
+            if join in ('miter', 'miter-clip', 'arcs') and math.cos(half) > 1e-12 and 1.0 / math.cos(half) <= miterlimit:
+                den = d1[0] * d2[1] - d1[1] * d2[0]
+                t = ((p2[0] - p1[0]) * d2[1] - (p2[1] - p1[1]) * d2[0]) / den if abs(den) > 1e-12 else 0.0
+                m = (p1[0] + d1[0] * t, p1[1] + d1[1] * t)
+                add([v, p1, m, p2])
+            else:
+                add([v, p1, p2])
+        if not closed and cap == 'round':
+            disc(pts[0])
+            disc(pts[-1])
+    return ring_region(rings, 'nonzero')
 
 
 def lines_near(lines, reg, dist):
@@ -2506,33 +2618,69 @@ class Converter:
         rule = st.get('fill-rule', 'nonzero')
         rings = [pts for pts, _ in subs if len(pts) >= 3] if has_fill and tag != 'line' else []
         lines = [pts + [pts[0]] if closed else pts for pts, closed in subs] if has_stroke else []
-        if region_covers(reg, rings, rule, lines):
-            if lines and lines_near(lines, reg, sw * scale / 2):
-                self.approx['clip: stroke reaching past the clip edge kept'] += 1
-            else:
-                self.clip_count(st, 'none')
+        hw = sw * (self.k if st.get('_nss') else scale) / 2.0
+        covers = region_covers(reg, rings, rule, lines)
+        near = bool(lines) and lines_near(lines, reg, hw)
+        if covers and not near:
+            self.clip_count(st, 'none')
             return False
-        fill_rings, ok = boolean_rings(('and', [ring_region(rings, rule), reg])) if rings else ([], True)
-        pieces = clip_lines(lines, reg) if lines else []
+        da = st.get('stroke-dasharray')
+        dashed = bool(da) and da != 'none' and sum(float(v) for v in _NUM.findall(da)) > 0
+        if covers and dashed:
+            self.approx['clip: dashed stroke reaching past the clip edge kept'] += 1
+            return False
+        # the fill: unchanged (curves kept) when it lies inside the clip, else cut
+        if covers:
+            fill_rings, ok = None, True
+        else:
+            fill_rings, ok = boolean_rings(('and', [ring_region(rings, rule), reg])) if rings else ([], True)
+        # the stroke: a dashed one is cut along its centre line; a solid one is cut exactly, as the area it covers
+        pieces, stroke_rings = [], []
+        if lines and dashed:
+            pieces = clip_lines(lines, reg)
+            self.approx['clip: dashed stroke cut along its centre line'] += 1
+        elif lines:
+            self.stroke_scale(st, M)            # the band has one width, as PowerPoint's line had
+            join = st.get('stroke-linejoin', 'miter')
+            band = stroke_region([(pts, closed) for pts, closed in subs], hw,
+                                 st.get('stroke-linecap', 'butt'), join, num(st.get('stroke-miterlimit'), 4.0))
+            stroke_rings, ok2 = boolean_rings(('and', [band, reg]))
+            ok = ok and ok2
         if not ok:
             self.warn['clip-path dropped (geometry could not be cut)'] += 1
             return False
-        if not fill_rings and not pieces:
+        if not fill_rings and fill_rings is not None and not pieces and not stroke_rings:
             self.clip_count(st, 'hidden')
             return None
         ub = segs_bbox(segs)
         ubox = (ub[0], ub[1], ub[2] - ub[0], ub[3] - ub[1])
         items = []
-        if fill_rings:
-            fsegs = []
-            for r in fill_rings:
+
+        def rings_segs(rs):
+            out = []
+            for r in rs:
                 r = [mat_apply(inv, x, y) for x, y in r]
-                fsegs += [('M', r[0])] + [('L', q) for q in r[1:]] + [('Z',)]
-            s2 = dict(st)
-            s2['stroke'] = 'none'
-            r = self.emit_segments(el, s2, M, fsegs, ubox_ref=ubox)
+                out += [('M', r[0])] + [('L', q) for q in r[1:]] + [('Z',)]
+            return out
+        if fill_rings is None and rings:
+            r = self.emit_segments(el, dict(st, stroke='none'), M, segs)
             if r:
                 items.append(r)
+        elif fill_rings:
+            s2 = dict(st)
+            s2['stroke'] = 'none'
+            r = self.emit_segments(el, s2, M, rings_segs(fill_rings), ubox_ref=ubox)
+            if r:
+                items.append(r)
+        if stroke_rings:
+            # the stroke's paint becomes the fill of the area it covers
+            s3 = dict(st, fill=st.get('stroke'), stroke='none')
+            s3['fill-opacity'] = st.get('stroke-opacity', '1')
+            s3['fill-rule'] = 'nonzero'
+            r = self.emit_segments(el, s3, M, rings_segs(stroke_rings), ubox_ref=ubox)
+            if r:
+                items.append(r)
+                self.stats['strokes cut exactly (drawn as shapes)'] += 1
         if pieces:
             ssegs = []
             for pc in pieces:
